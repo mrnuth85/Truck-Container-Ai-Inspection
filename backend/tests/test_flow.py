@@ -1,0 +1,1841 @@
+import io
+import asyncio
+from fastapi.testclient import TestClient
+from PIL import Image
+from db import Session, User, Inspection, passwords, Base, engine, Provider
+import main
+import workflow
+import pipeline
+import vision
+import pytest
+
+
+@pytest.fixture
+def client(monkeypatch):
+    assert engine.dialect.name == "sqlite"
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(workflow, "dispatch", lambda item: None)
+    monkeypatch.setattr(main, "dispatch", lambda item: None)
+    monkeypatch.setattr(main.cache, "incr", lambda key: 2)
+    monkeypatch.setattr(main.cache, "ping", lambda: True)
+    with Session.begin() as db:
+        db.add(
+            User(
+                email="admin@example.org",
+                password=passwords.hash("test-only-long"),
+                role="admin",
+            )
+        )
+    return sign("admin")
+
+
+def sign(name):
+    c = TestClient(main.app)
+    assert (
+        c.post(
+            "/api/login",
+            json=dict(email=name + "@example.org", password="test-only-long"),
+        ).status_code
+        == 200
+    )
+    c.headers["x-csrf"] = c.get("/api/me").json()["csrf"]
+    return c
+
+
+def upload(c):
+    b = io.BytesIO()
+    Image.new("RGB", (400, 200), "white").save(b, "JPEG")
+    f = ("files", ("a.jpg", b.getvalue(), "image/jpeg"))
+    response = c.post("/api/inspections", files=[f, f])
+    assert response.status_code == 200, response.text
+    return response.json()["id"]
+
+
+def run(i):
+    with Session() as db:
+        token = db.get(Inspection, i).run
+    asyncio.run(pipeline.process(i, token))
+
+
+def test_failure_and_auth(client):
+    assert client.get("/api/health").is_success
+    assert client.post("/api/logout", headers={"x-csrf": "bad"}).status_code == 403
+    assert (
+        client.post("/api/inspections", files={"files": ("x.jpg", b"bad")}).status_code
+        == 422
+    )
+    i = upload(client)
+    run(i)
+    path = f"/api/inspections/{i}"
+    r = client.get(path).json()
+    assert r["status"] == "FAILED" and len(r["photos"]) == 1
+    assert client.post(path + "/status", json={"status": "APPROVED"}).status_code == 409
+    assert client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    ).is_success
+    driver = sign("driver")
+    assert driver.get(path).status_code == 404
+    assert driver.get("/api/photos/" + r["photos"][0]["id"]).status_code == 404
+    assert driver.get("/api/providers").status_code == 403
+    assert driver.get("/api/inspections").json()["items"] == []
+    assert client.post("/api/logout").is_success
+    assert client.get("/api/me").status_code == 401
+
+
+def test_workflow(client, monkeypatch):
+    config = dict(
+        name="test",
+        adapter="OpenAI",
+        key="private-test",
+        endpoint="https://api.openai.com/v1/chat/completions",
+        model="test",
+    )
+    assert client.post("/api/providers", json=config).is_success
+    assert "private-test" not in client.get("/api/providers").text
+    with Session() as db:
+        assert "private-test" not in db.get(Provider, 1).secret
+    i = upload(client)
+
+    async def answer(*args):
+        return dict(
+            vehicle_type="TRUCK",
+            components=[],
+            damages=[
+                dict(
+                    component_code="TRUCK_HOOD",
+                    description="Test",
+                    damage_type="Dent",
+                    severity="MINOR",
+                    bounding_box=[0, 0, 0.5, 0.5],
+                    verified=False,
+                )
+            ],
+        )
+
+    monkeypatch.setattr(vision, "request", answer)
+    run(i)
+    path = f"/api/inspections/{i}"
+    data = client.get(path).json()
+    assert data["status"] == "AI_COMPLETED"
+    photo = data["photos"][0]
+    url = "/api/photos/" + photo["id"]
+    assert client.get(url + "?crop=0").is_success
+
+    def change(status):
+        return client.post(path + "/status", json=dict(status=status))
+
+    assert change("PENDING_REVIEW").is_success
+    assert change("UNDER_REVIEW").is_success
+    assert change("APPROVED").status_code == 409
+    assert client.put(url + "/findings", json=photo["result"]["damages"]).is_success
+    for status in [
+        "APPROVED",
+        "REPAIR_REQUIRED",
+        "REPAIR_IN_PROGRESS",
+        "REPAIR_VERIFIED",
+        "CLOSED",
+    ]:
+        assert change(status).is_success
+    assert client.get(path + "/export?format=xlsx").content.startswith(b"PK")
+    assert b"TRUCK_HOOD" in client.get(path + "/export?format=csv").content
+    token = client.post(path + "/share").json()["url"].split("=")[-1]
+    guest = TestClient(main.app, headers={"x-report": token})
+    assert guest.get("/api/shared").is_success and guest.get(url).is_success
+    assert client.delete(path + "/share").is_success
+    assert guest.get(url).status_code == 404
+
+
+def test_validation():
+    with pytest.raises(ValueError):
+        vision.check_url("https://127.0.0.1/admin")
+    with pytest.raises(ValueError):
+        vision.Finding(
+            component_code="UNKNOWN",
+            damage_type="Test",
+            description="Test",
+            severity="MINOR",
+            bounding_box=[0, 0.8, 0.2, 0.3],
+        )
+
+
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        "Gemini",
+        "Ollama",
+        "Azure",
+        "OpenAI",
+        "OpenRouter",
+        "Anthropic",
+        "Compatible",
+        "Custom",
+    ],
+)
+def test_adapter(adapter):
+    import json
+    import httpx
+
+    value = json.dumps(dict(vehicle_type="TRUCK", components=[], damages=[]))
+
+    def respond(request):
+        assert b"image-content" in request.content
+        return httpx.Response(
+            200,
+            json={
+                "Gemini": {"candidates": [{"content": {"parts": [{"text": value}]}}]},
+                "Anthropic": {"content": [{"text": value}]},
+                "Ollama": {"response": value},
+                "Custom": {"output": value},
+            }.get(adapter, {"choices": [{"message": {"content": value}}]}),
+        )
+
+    async def check():
+        p = Provider(
+            name="primary",
+            adapter=adapter,
+            model="vision",
+            endpoint="https://api.openai.com/v1/test",
+            mapping={"result": "output"},
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
+            return await vision.request(c, p, "image-content", "FAST")
+
+    assert asyncio.run(check())["vehicle_type"] == "TRUCK"
+
+
+def test_fallback(client, monkeypatch):
+    assert client.put("/api/settings", json={"fallback": True, "retries": 0}).is_success
+    for i in [1, 2]:
+        assert client.post(
+            "/api/providers",
+            json=dict(
+                name=str(i),
+                priority=i,
+                adapter="OpenAI",
+                endpoint="https://api.openai.com/v1/chat/completions",
+                model="test",
+            ),
+        ).is_success
+
+    async def answer(c, p, image, mode):
+        if p.priority == 1:
+            raise ValueError()
+        return dict(vehicle_type="TRAILER", components=[], damages=[])
+
+    monkeypatch.setattr(vision, "request", answer)
+    i = upload(client)
+    run(i)
+    assert (
+        client.get("/api/inspections/" + str(i)).json()["photos"][0]["provider"] == "2"
+    )
+    assert len(client.get("/api/metrics").json()) == 2
+
+
+def test_vehicle_and_role(client):
+    vehicle = client.post(
+        "/api/vehicles", json={"kind": "TRUCK", "number": "ABC 123", "department": "SV"}
+    ).json()
+    assert (
+        client.post(
+            "/api/vehicles", json={"kind": "TRUCK", "number": "abc 123"}
+        ).status_code
+        == 409
+    )
+    i = upload(client)
+    run(i)
+    path = "/api/inspections/" + str(i)
+    assert client.put(path + "/vehicle?vehicle=" + str(vehicle["id"])).is_success
+    assert client.get(path).json()["number"] == "ABC 123"
+    assert client.post(
+        "/api/users",
+        json=dict(
+            email="viewer@example.org",
+            password="test-only-long",
+            role="viewer",
+            department="other",
+        ),
+    ).is_success
+    assert sign("viewer").get(path).status_code == 404
+
+
+def test_progress_scope_and_replay(client):
+    import progress
+    from db import digest
+
+    i = upload(client)
+    with Session() as db:
+        assert (
+            db.execute(progress.query(i, digest(client.cookies["sv"]))).first()[0]
+            == "AI_QUEUED"
+        )
+        old = db.get(Inspection, i).run
+    run(i)
+    path = "/api/inspections/" + str(i)
+    assert client.post(path + "/status", json={"status": "SUBMITTED"}).is_success
+    asyncio.run(pipeline.process(i, old))
+    assert client.get(path).json()["status"] == "AI_QUEUED"
+    assert client.post(path + "/status", json={"status": "CANCELLED"}).is_success
+    run(i)
+    assert client.get(path).json()["status"] == "CANCELLED"
+
+
+def test_migrate():
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import inspect
+
+    assert engine.dialect.name == "sqlite"
+    Base.metadata.drop_all(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE IF EXISTS alembic_version")
+    config = Config("alembic.ini")
+    command.upgrade(config, "head")
+    command.upgrade(config, "head")
+    assert set(Base.metadata.tables) <= set(inspect(engine).get_table_names())
+
+
+def test_cache(client, monkeypatch):
+    from db import Photo
+
+    class Cache:
+        value = None
+
+        def from_url(*args, **kwargs):
+            return Cache()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, key):
+            return Cache.value
+
+        async def setex(self, key, seconds, value):
+            Cache.value = value
+
+    calls = []
+
+    async def request(*a):
+        calls.append(1)
+        return dict(vehicle_type="TRUCK", components=[], damages=[])
+
+    monkeypatch.setenv("AI_CACHE_ENABLED", "true")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    monkeypatch.setattr(vision, "Redis", Cache)
+    monkeypatch.setattr(vision, "request", request)
+    i = upload(client)
+    with Session() as db:
+        photo = db.query(Photo).filter_by(inspection=i).one()
+    p = Provider(name="test", model="test")
+    from unittest.mock import Mock
+
+    prepare = Mock(wraps=vision.prepare)
+    monkeypatch.setattr(vision, "prepare", prepare)
+    for bypass in [False, False, True]:
+        asyncio.run(vision.detect(None, photo, "FAST", [p], bypass))
+    assert len(calls) == 2 and b"TRUCK" not in Cache.value
+    assert prepare.call_count == 2
+
+
+def test_policy_routing(client):
+    from routing import route, settings
+    from db import Attempt
+
+    for i in [1, 2]:
+        assert client.post(
+            "/api/providers",
+            json=dict(
+                name=str(i),
+                priority=i,
+                quality=20 * i,
+                estimated_micros=100 - i,
+                adapter="OpenAI",
+                endpoint="https://api.openai.com/v1/chat/completions",
+                model="test",
+            ),
+        ).is_success
+    with Session.begin() as db:
+        assert [p.name for p in route(db, "FAST", settings(db))] == ["1"]
+        for strategy in ["cost", "quality"]:
+            assert client.put("/api/settings", json={"strategy": strategy}).is_success
+            db.expire_all()
+            assert [p.name for p in route(db, "FAST", settings(db))] == ["2"]
+        for _ in range(3):
+            db.add(
+                Attempt(provider="2", model="test", outcome="HTTP 429", duration_ms=10)
+            )
+        db.flush()
+        assert [p.name for p in route(db, "FAST", settings(db))] == ["1"]
+
+
+def test_mysql_schema():
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.schema import CreateTable
+
+    for table in Base.metadata.sorted_tables:
+        assert "CREATE TABLE" in str(
+            CreateTable(table).compile(dialect=mysql.dialect())
+        )
+
+
+def test_schema_matches_migration():
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+    from alembic.config import Config
+    from alembic import command
+    from sqlalchemy import text
+
+    assert engine.dialect.name == "sqlite"
+    Base.metadata.drop_all(engine)
+    with engine.begin() as db:
+        db.execute(text("DROP TABLE IF EXISTS alembic_version"))
+    command.upgrade(Config("alembic.ini"), "head")
+    with engine.connect() as db:
+        assert compare_metadata(MigrationContext.configure(db), Base.metadata) == []
+
+
+def test_pdf_report(client, monkeypatch):
+    import pdf_export
+    from db import storage
+    from pypdf import PdfReader
+
+    i = upload(client)
+    run(i)
+    monkeypatch.setattr(main, "send_export", pdf_export.generate)
+    job = client.post(f"/api/inspections/{i}/pdf").json()
+    path = "/api/exports/" + job["id"]
+    assert client.get(path).json()["status"] == "ready"
+    content = client.get(path + "?download=true").content
+    assert len(PdfReader(io.BytesIO(content)).pages) > 0
+    assert storage.joinpath(job["id"] + ".pdf").exists()
+
+
+def test_sessions(client):
+    other = sign("admin")
+    sessions = client.get("/api/sessions").json()
+    assert len(sessions) == 2
+    key = next(s["key"] for s in sessions if not s["current"])
+    assert client.delete("/api/sessions/" + key).is_success
+    assert other.get("/api/me").status_code == 401
+    assert client.put(
+        "/api/password", json=dict(old="test-only-long", password="different-test")
+    ).is_success
+    assert client.get("/api/me").status_code == 401
+
+
+def test_excel_and_driver(client):
+    from openpyxl import load_workbook
+
+    book = load_workbook(io.BytesIO(client.get("/api/vehicles.xlsx").content))
+    book.active.append(["ABC", "TRUCK", "Ops", True])
+    buf = io.BytesIO()
+    book.save(buf)
+
+    def submit():
+        return client.post(
+            "/api/vehicles/import", files={"file": ("test.xlsx", buf.getvalue())}
+        )
+
+    assert submit().json() == {"count": 1}
+    assert submit().status_code == 409
+    driver = client.post(
+        "/api/users",
+        json=dict(
+            email="driver@example.org",
+            password="test-only-long",
+            role="driver",
+            department="Ops",
+        ),
+    ).json()
+    path = "/api/vehicles/1/assignments"
+    assert client.put(path + "?driver=" + str(driver["id"])).is_success
+    assert client.get(path).json()[0]["ended"] is None
+    assert client.put(path).is_success
+    assert client.get(path).json()[0]["ended"]
+    assert sign("driver").get(path).status_code == 403
+
+
+def test_repair_evidence(client):
+    i = upload(client)
+    with Session.begin() as db:
+        db.get(Inspection, i).status = "APPROVED"
+    path = f"/api/inspections/{i}"
+
+    def status(s):
+        return client.post(
+            path + "/status",
+            json=dict(status=s, currency="KHR", priority="URGENT", cost_cents=1000000),
+        )
+
+    assert status("REPAIR_REQUIRED").is_success
+    pic = io.BytesIO()
+    Image.new("RGB", (200, 200), "gray").save(pic, "JPEG")
+    for stage in ["before", "after"]:
+        im = client.post(
+            path + "/repair-images", files={"file": ("proof.jpg", pic.getvalue())}
+        ).json()
+        assert im["stage"] == stage
+        assert client.get("/api/repair-images/" + im["id"]).content == pic.getvalue()
+        assert status(
+            "REPAIR_IN_PROGRESS" if stage == "before" else "REPAIR_VERIFIED"
+        ).is_success
+    r = client.get(path).json()["repair"]
+    assert r["currency"] == "KHR" and len(r["images"]) == 2 and r["verified_at"]
+
+
+def test_performance(client):
+    from db import Attempt
+    from usage import tokens
+
+    assert tokens(
+        {"usageMetadata": {"promptTokenCount": 23, "candidatesTokenCount": 18}}
+    ) == {"input_tokens": 23, "output_tokens": 18}
+    assert tokens({}) == {}
+    assert client.get("/api/performance").json()["p95"] is None
+    with Session.begin() as db:
+        for t in [110, 210, 410, 870]:
+            db.add(
+                Attempt(
+                    provider="vision",
+                    model="one",
+                    duration_ms=t,
+                    mode="FAST",
+                    outcome="ok",
+                    input_tokens=12,
+                    estimated_micros=1000,
+                )
+            )
+        db.add(
+            Attempt(provider="vision", model="one", duration_ms=12, outcome="cached")
+        )
+    stats = client.get("/api/performance").json()
+    assert stats["requests"] == 4 and stats["p95"] == 870 and stats["p50"] == 210
+    assert stats["input_tokens"] == 48 and stats["estimated_usd"] == 0.004
+
+
+def test_budget():
+    with pytest.raises(ValueError):
+        vision.Config(
+            name="Budget",
+            model="test",
+            endpoint="https://api.openai.com",
+            adapter="OpenAI",
+            daily_micro_usd=100,
+        )
+
+
+def test_notices(client):
+    i = upload(client)
+    run(i)
+    n = client.get("/api/notices").json()[0]
+    assert n["inspection"] == i
+    assert client.post("/api/notices/" + str(n["id"]) + "/read").is_success
+    (submission,) = client.get("/api/notices").json()
+    assert "New inspection" in submission["message"]
+    assert client.post(f"/api/notices/{submission['id']}/read").is_success
+    assert not client.get("/api/notices").json()
+
+
+def test_guided_telegram(client):
+    from telegram_flow import advance, phrase
+
+    assert client.post(
+        "/api/vehicles", json={"number": "SV112", "kind": "TRUCK"}
+    ).is_success
+    state = {"preferred_language": "km"}
+    for text, expected in [
+        ("/inspect", "vehicle"),
+        ("invalid", "unknown"),
+        ("sv112", "purpose"),
+        ("Delivery", "mode"),
+        ("standard", "photo"),
+    ]:
+        state, key = advance(state, text, 1)
+        assert key == expected
+        assert phrase(key, state) != phrase(key, {"preferred_language": "en"})
+    assert (
+        state["vehicle"] == 1
+        and state["purpose"] == "Delivery"
+        and state["mode"] == "STANDARD"
+    )
+    state, key = advance(state, "/cancel", 1)
+    assert state == {"preferred_language": "km"}
+
+
+def test_telegram_webhook_disabled(client, monkeypatch):
+    url = "/api/v1/telegram/webhook"
+    assert client.post(url, json={}).status_code == 403
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_MODE", "webhook")
+    monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "x" * 40)
+    assert (
+        client.post(
+            url, json={}, headers={"X-Telegram-Bot-Api-Secret-Token": "bad"}
+        ).status_code
+        == 403
+    )
+
+
+def test_analytics(client):
+    upload(client)
+    assert client.get("/api/analytics").json()["count"] == 1
+    assert client.get("/api/analytics?department=other").json()["count"] == 0
+    assert client.get("/api/analytics?format=xlsx").content.startswith(b"PK")
+    assert b"INS/" in client.get("/api/analytics?format=csv").content
+    assert (
+        client.get("/api/analytics?start=2026-12-10&end=2026-10-01").status_code == 422
+    )
+
+
+def test_advanced_recheck(monkeypatch):
+    async def second(*args, **kwargs):
+        assert kwargs["review"]
+        return dict(vehicle_type="TRUCK", damages=[], missing_views=["LEFT"])
+
+    monkeypatch.setattr(vision, "request", second)
+    result = dict(
+        vehicle_type="TRUCK",
+        damages=[
+            dict(component_code="TRUCK_HOOD", damage_type="Dent", severity="MAJOR")
+        ],
+    )
+    attempts = []
+    from db import Photo
+
+    asyncio.run(
+        vision.recheck(
+            None,
+            Provider(name="test", model="vision"),
+            "",
+            result,
+            15,
+            attempts,
+            Photo(id="test"),
+        )
+    )
+    assert result["quality_issues"] and result["missing_views"] == ["LEFT"]
+    assert len(result["damages"]) == 1 and attempts[0]["outcome"] == "ok"
+
+
+def test_idempotent_submission(client):
+    pic = io.BytesIO()
+    Image.new("RGB", (220, 260), "white").save(pic, "PNG")
+
+    def post(purpose):
+        return client.post(
+            "/api/v1/inspections",
+            headers={"Idempotency-Key": "same-request"},
+            data={"purpose": purpose},
+            files={"files": ("test.png", pic.getvalue())},
+        )
+
+    assert post("test").json()["id"] == post("test").json()["id"]
+    assert post("other").status_code == 409
+    assert len(client.get("/api/notices").json()) == 1
+    assert client.get("/api/v1/inspections").json()["total"] == 1
+    assert client.get("/api/v1/inspections/1/history").is_success
+    assert "/api/v1/health" in client.get("/api/openapi.json").json()["paths"]
+
+
+def test_reset(client):
+    u = client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    ).json()
+    driver = sign("driver")
+    link = client.post("/api/users/" + str(u["id"]) + "/reset").json()["url"]
+    payload = dict(token=link.split("=")[-1], password="new-test-password")
+    assert driver.post("/api/reset", json=payload).is_success
+    assert driver.get("/api/me").status_code == 401
+    assert driver.post("/api/reset", json=payload).status_code == 404
+
+
+def test_container_check(client):
+    from comparison import valid_container
+
+    assert valid_container("CSQU3054383")
+    assert not valid_container("CSQU3054389")
+    assert (
+        client.post(
+            "/api/vehicles", json={"kind": "CONTAINER", "number": "CSQU3054389"}
+        ).status_code
+        == 422
+    )
+
+
+def test_comparison():
+    from comparison import compare
+
+    d = dict(
+        component_code="TRUCK_HOOD",
+        damage_type="Dent",
+        side="FRONT",
+        verified=True,
+        severity="MINOR",
+        bounding_box=[0.1, 0.2, 0.3, 0.4],
+    )
+
+    def report(damages):
+        return {
+            "photos": [{"id": "a", "result": {"damages": damages}}],
+            "checklist": {},
+        }
+
+    assert (
+        compare(report([dict(d, severity="MAJOR")]), report([d]))[0]["assessment"]
+        == "Potentially worsened"
+    )
+    assert (
+        "without confirmed match" in compare(report([]), report([d]))[0]["assessment"]
+    )
+
+
+def test_bot_settings(client, monkeypatch):
+    import httpx
+    from db import TelegramConfig, cipher
+    from telegram_config import configuration
+
+    path = "/api/telegram"
+    token = "12345:" + "a" * 35
+    assert client.get(path).json()["state"] == "disabled"
+    assert client.post(path + "/test", json={"token": "bad"}).status_code == 422
+    assert (
+        client.post(
+            path, json={"enabled": True}, headers={"x-csrf": "wrong"}
+        ).status_code
+        == 403
+    )
+    called = []
+
+    def mock(self, url, **kwargs):
+        called.append(url.split("/")[-1])
+        result = (
+            dict(username="demo_bot", is_bot=True)
+            if url.endswith("/getMe")
+            else {"url": ""}
+        )
+        return httpx.Response(
+            200, json=dict(ok=True, result=result), request=httpx.Request("POST", url)
+        )
+
+    class FakeTelegram(httpx.Client):
+        post = mock
+
+    monkeypatch.setattr(httpx, "Client", FakeTelegram)
+
+    assert client.post(path + "/test", json={"token": token}).json() == {
+        "username": "demo_bot"
+    }
+    assert called == ["getMe", "getWebhookInfo"]
+    assert not client.get(path).json()["configured"]
+    assert client.post(path, json={"token": token, "enabled": True}).is_success
+    with Session() as db:
+        row = db.get(TelegramConfig, 1)
+        assert (
+            token not in row.secret
+            and cipher().decrypt(row.secret.encode()).decode() == token
+        )
+        assert configuration(db)[:2] == (True, token)
+    monkeypatch.setattr(main.cache, "get", lambda key: b"connected")
+    result = client.get(path)
+    assert token not in result.text and result.json()["state"] == "connected"
+    assert client.post(path + "/test", json={}).is_success
+
+    def rejected(self, url, **kwargs):
+        return httpx.Response(401)
+
+    monkeypatch.setattr(httpx.Client, "post", rejected)
+    response = client.post(path, json={"token": token, "enabled": True})
+    assert response.status_code == 422 and token not in response.text
+    assert client.post(path, json={"enabled": False}).is_success
+    assert client.get(path).json()["state"] == "disabled"
+
+
+def test_bot_accounts(client, monkeypatch):
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import bot
+    from aiogram import Bot
+    from aiogram.types import Update, Message
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from telegram_flow import advance
+
+    monkeypatch.setattr(bot.dp.fsm, "storage", MemoryStorage())
+    answers = []
+
+    async def answer(message, text, **kwargs):
+        answers.append((message.chat.id, text))
+
+    async def download(self, file, destination):
+        Image.new("RGB", (400, 200), "white").save(destination, "JPEG")
+
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(Bot, "download", download)
+    first = 9876543210123
+
+    async def scenario():
+        async with Bot(token="12345:" + "a" * 35) as tg:
+
+            async def send(sender, n, text=None, name=None, kind="private"):
+                message = dict(
+                    message_id=n, date=1700000000, chat=dict(id=sender, type=kind)
+                )
+                message["from"] = dict(
+                    id=sender,
+                    is_bot=False,
+                    first_name="Alex",
+                    last_name="Test",
+                    username=name,
+                )
+                if text:
+                    message["text"] = text
+                else:
+                    message["photo"] = [
+                        dict(
+                            file_id="photo",
+                            file_unique_id="id",
+                            width=400,
+                            height=200,
+                            file_size=100,
+                        )
+                    ]
+                await bot.dp.feed_update(
+                    tg, Update.model_validate(dict(update_id=n, message=message))
+                )
+
+            await send(11, 1, "/start", kind="group")
+            assert not answers
+            await send(first, 2, name="original")
+            assert answers == [(first, "បានទទួលរូបថតហើយ។ សូមរង់ចាំបន្តិច។")]
+            with Session() as db:
+                ref = db.query(Inspection).one().ref()
+            await send(22, 3, "/start")
+            assert "ផ្ញើរូបថត" in answers[-1][1]
+            await send(22, 30, "/language en")
+            assert "Send an image" in answers[-1][1]
+            await send(22, 4, "/history")
+            assert "No inspections" in answers[-1][1]
+            await send(22, 5, "/inspect")
+            assert "What should I check" in answers[-1][1]
+            await send(22, 6, "Pretrip")
+            await send(22, 7, "STANDARD")
+            before = len(answers)
+            await send(22, 8)
+            assert len(answers) == before + 1 and answers[-1][1].startswith("Received.")
+            with Session() as db:
+                second = (
+                    db.query(Inspection).order_by(Inspection.id.desc()).first().ref()
+                )
+            assert second != ref
+            await send(first, 9, "/history", "updated")
+            assert ref in answers[-1][1] and second not in answers[-1][1]
+
+    asyncio.run(scenario())
+    with Session() as db:
+        assert {
+            (p.telegram_message_id, p.telegram_language) for p in db.query(main.Photo)
+        } == {(2, "km"), (8, "en")}
+    path = "/api/telegram"
+    result = client.get(path).json()
+    assert result["count"] == 2
+    assert [i["photos"] for i in result["uploads"]] == [1, 1]
+    assert result["uploads"][0]["telegram"] == "22"
+    gallery = client.get(f"{path}/accounts/{first}/photos").json()
+    assert gallery["total"] == 1
+    photo = gallery["photos"][0]
+    assert photo["inspection"] == result["uploads"][1]["id"]
+    preview = client.get(f"/api/photos/{photo['id']}?preview=true")
+    assert preview.headers["content-type"] == "image/jpeg"
+    assert Image.open(io.BytesIO(preview.content)).size == (400, 200)
+    accounts = client.get(path + "?search=@updated").json()["accounts"]
+    assert len(accounts) == 1
+    a = accounts[0]
+    assert a["telegram"] == str(first) and a["name"] == "Alex Test"
+    assert a["inspections"] == 1 and a["last_seen"] >= a["first_seen"] > 0
+    assert client.get(path + "?search=987654").json()["count"] == 1
+    assert client.get(path + "?search=original").json()["count"] == 0
+    assert len(client.get("/api/users").json()) == 1
+    with Session() as db:
+        owner = db.query(User).filter_by(telegram=str(first)).one()
+        assert owner.role == "telegram"
+        assert (
+            client.post(
+                "/api/login", json=dict(email=owner.email, password="test-only-long")
+            ).status_code
+            == 401
+        )
+        assert client.post(f"/api/users/{owner.id}/reset").status_code == 403
+        assert client.post(f"/api/users/{owner.id}/toggle").status_code == 403
+    client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", role="driver", password="test-only-long"),
+    )
+    assert sign("driver").get(path).status_code == 403
+    assert client.post(path + "/link/1", json={"telegram": "123"}).status_code == 404
+
+
+def test_legacy_sender_and_concurrent_first_contact(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from aiogram.types import User as Sender
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    from bot import track_sender
+
+    with Session.begin() as db:
+        db.get(User, 1).telegram = "42"
+    assert track_sender(Sender(id=42, is_bot=False, first_name="Sam")) == 1
+    sender = Sender(id=1234, is_bot=False, first_name="Sam")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ids = list(pool.map(track_sender, [sender] * 4))
+    assert len(set(ids)) == 1 and ids[0] != 1
+    with Session() as db:
+        assert db.get(User, 1).role == "admin"
+        assert db.query(User).count() == 2
+
+
+def test_poll_batches_and_disable(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import bot
+
+    async def exercise():
+        received = []
+        second = asyncio.Event()
+
+        async def deliver(bot_instance, update):
+            received.append(update.update_id)
+            if update.update_id == 1:
+                await asyncio.wait_for(second.wait(), 1)
+            else:
+                second.set()
+
+        async def updates(offset, **kwargs):
+            if offset == 3:
+                await asyncio.wait_for(second.wait(), 1)
+            return [SimpleNamespace(update_id=offset or 1)]
+
+        states = iter([("token", "r1"), ("token", "r1"), ("", "r2")])
+        monkeypatch.setattr(bot, "polling_config", lambda: next(states))
+        monkeypatch.setattr(bot.dp, "feed_update", deliver)
+        redis = AsyncMock()
+        await bot.poll(SimpleNamespace(token="token", get_updates=updates), redis, "r1")
+        assert received == [1, 2]
+        assert redis.set.await_count == 2
+        redis.set.assert_awaited_with("sv:telegram:poll:r1", "connected", ex=30)
+
+    asyncio.run(exercise())
+
+
+def test_http_gateway_exact_match(client, monkeypatch):
+    endpoint = "http://45.201.196.19:3003/v1/chat/completions"
+    data = dict(
+        name="My AI Route",
+        model="codex/gpt-6.3-astra-medium",
+        adapter="Compatible",
+        endpoint=endpoint,
+        enabled=False,
+    )
+    monkeypatch.delenv("AI_HTTP_GATEWAY_ENDPOINT", raising=False)
+    assert client.post("/api/providers", json=data).status_code == 422
+    monkeypatch.setenv("AI_HTTP_GATEWAY_ENDPOINT", endpoint)
+    for url in (
+        endpoint + "?key=x",
+        endpoint + "#x",
+        endpoint + "/",
+        endpoint.replace("3003", "3004"),
+        endpoint.replace("45.201", "46.201"),
+        endpoint.replace("://", "://user@"),
+        endpoint.replace("/chat/completions", ""),
+        "http://api.openai.com/v1/chat/completions",
+    ):
+        with pytest.raises(ValueError):
+            vision.check_url(url, "Compatible")
+    with pytest.raises(ValueError):
+        vision.check_url(endpoint, "Custom")
+    result = client.post("/api/providers", json=data)
+    assert result.is_success
+    with Session() as db:
+        p = db.get(Provider, result.json()["id"])
+        vision.check_url(p.endpoint, p.adapter)
+        _, body, path = vision.payload(p, "image", "prompt")
+        assert body["messages"][0]["content"][1]["type"] == "image_url"
+        assert path == "choices.0.message.content"
+
+
+def test_telegram_gallery_scope_and_pagination(client):
+    from db import Photo
+
+    client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    )
+    path = "/api/telegram/accounts/111/photos"
+    with Session.begin() as db:
+        db.get(User, 1).telegram = "111"
+        db.get(User, 2).telegram = "222"
+    assert client.get(path).json()["total"] == 0
+    assert client.get("/api/telegram/accounts/404/photos").status_code == 404
+    upload(client)
+    result = dict(
+        vehicle_type="TRUCK", damages=[dict(severity="MAJOR", description="Dent")]
+    )
+    with Session.begin() as db:
+        for i in range(25):
+            item = Inspection(
+                owner=1, source="telegram", status="AI_COMPLETED", mode="FAST"
+            )
+            db.add(item)
+            db.flush()
+            db.add(
+                Photo(
+                    id=f"p{i}",
+                    inspection=item.id,
+                    sha="original",
+                    source="telegram",
+                    result=result,
+                )
+            )
+        db.add(
+            Photo(
+                id="extra",
+                inspection=item.id,
+                sha="album",
+                source="telegram",
+                error="Failed",
+            )
+        )
+        db.add(Photo(id="staff", inspection=item.id, sha="added", source="web"))
+        other = Inspection(owner=2, source="telegram")
+        db.add(other)
+        db.flush()
+        db.add(Photo(id="other", inspection=other.id, sha="other", source="telegram"))
+    pages = [client.get(f"{path}?page={n}").json() for n in range(1, 4)]
+    assert [len(p["photos"]) for p in pages] == [12, 12, 2]
+    assert pages[0]["total"] == 26
+    photos = {p["id"]: p for page in pages for p in page["photos"]}
+    assert set(photos) == {f"p{i}" for i in range(25)} | {"extra"}
+    assert photos["p0"]["result"] == result
+    assert photos["extra"]["error"] == "Failed"
+    driver = sign("driver")
+    assert driver.get(path).status_code == 403
+    assert driver.get("/api/photos/p0?preview=true").status_code == 404
+    assert TestClient(main.app).get(path).status_code == 401
+
+
+def test_telegram_album_results(client, monkeypatch):
+    import httpx, json
+    from db import Photo, storage
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import jobs, telegram_results
+
+    monkeypatch.setattr(jobs, "configuration", lambda db: (True, "fake", None, "test"))
+    attempts = []
+
+    def post(url, **kwargs):
+        data = kwargs["data"]
+        assert data["chat_id"] == "321"
+        assert json.loads(data["reply_parameters"])["allow_sending_without_reply"]
+        attempts.append(
+            (
+                json.loads(data["reply_parameters"])["message_id"],
+                url.split("/")[-1],
+                kwargs,
+            )
+        )
+        return httpx.Response(429 if len(attempts) == 2 else 200, json={"ok": True})
+
+    monkeypatch.setattr(telegram_results.telegram_client(), "post", post)
+    issue = dict(
+        component_code="TRUCK_FRONT_BUMPER",
+        damage_type="កាងមុខប្រេះ",
+        severity="MAJOR",
+        recommendation="សូមឱ្យជាងពិនិត្យកាងមុខ។",
+        bounding_box=[0.2, 0.2, 0.4, 0.3],
+    )
+    with Session.begin() as db:
+        db.get(User, 1).telegram = "321"
+        item = Inspection(
+            owner=1, source="telegram", status="PARTIAL", purpose="Private purpose"
+        )
+        db.add(item)
+        db.flush()
+        for i, damages in enumerate(
+            [[dict(issue, severity="MINOR", bounding_box=None), issue], [], None]
+        ):
+            p = Photo(
+                inspection=item.id,
+                source="telegram",
+                telegram_language="km",
+                telegram_message_id=11 + i,
+                sha=str(i),
+                result={"damages": damages} if damages is not None else None,
+            )
+            db.add(p)
+            db.flush()
+            Image.new("RGB", (800, 600), "white").save(storage / p.id, "JPEG")
+        db.add(Photo(inspection=item.id, source="web", sha="staff"))
+    jobs.notify(item.id, item.run)
+    with Session() as db:
+        assert not db.get(Inspection, item.id).notified
+    jobs.notify(item.id, item.run)
+    jobs.notify(item.id, item.run)
+    assert [(m, t) for m, t, _ in attempts] == [
+        (11, "sendPhoto"),
+        (12, "sendPhoto"),
+        (12, "sendPhoto"),
+        (13, "sendMessage"),
+    ]
+    result = attempts[0][2]
+    text = result["data"]["caption"]
+    assert "១. កាងមុខប្រេះ · ធ្ងន់" in text and issue["recommendation"] in text
+    assert "ទីតាំងមិនច្បាស់" in text and "purpose" not in text
+    assert "មិនឃើញ" in attempts[2][2]["data"]["caption"]
+    assert "វិភាគមិនបាន" in attempts[3][2]["data"]["text"]
+    image = Image.open(io.BytesIO(result["files"]["photo"][1]))
+    assert image.size == (800, 600)
+    assert image.getpixel((161, 200))[1] < 180
+    assert image.getpixel((400, 200))[1] > 240
+    with Session() as db:
+        assert db.get(Inspection, item.id).notified
+        original = db.query(Photo).filter_by(telegram_message_id=11).one()
+        assert Image.open(storage / original.id).getpixel((161, 200)) == (255, 255, 255)
+
+
+def test_caption_bounds_and_language():
+    from db import Photo
+    from telegram_results import caption
+
+    d = dict(
+        severity="CRITICAL", damage_type="ស្នាមប្រេះ" * 20, recommendation="ពិនិត្យ" * 60
+    )
+    photo = Photo(result={"damages": [d] * 100})
+    text = caption(photo, "INS/26-012345")
+    assert "បន្ទាន់" in text and "នៅសល់" in text
+    assert len(text.encode("utf-16-le")) <= 2048
+    photo.telegram_language = "en"
+    photo.result = {
+        "damages": [dict(d, damage_type="Dent", recommendation="Check panel.")]
+    }
+    assert "Dent · Critical" in caption(photo, "ref")
+    assert "Check panel." in caption(photo, "ref")
+
+
+def test_telegram_request_language(monkeypatch):
+    import httpx, json
+
+    def respond(req):
+        prompt = json.loads(req.content)["messages"][0]["content"][0]["text"]
+        assert "Khmer" in prompt and "recommendation" in prompt
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                dict(vehicle_type="UNKNOWN", damages=[], components=[])
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    async def check():
+        p = Provider(
+            adapter="Compatible",
+            model="vision",
+            endpoint="https://api.openai.com/v1/test",
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await vision.request(client, p, "mock", "FAST", language="km")
+
+    asyncio.run(check())
+
+
+def test_chat_upload_through_analysis_to_telegram(client, monkeypatch):
+    import httpx, json
+    from aiogram import Bot
+    from aiogram.types import Update, Message
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import bot, jobs
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(bot.dp.fsm, "storage", MemoryStorage())
+    from types import SimpleNamespace
+
+    # Preserve the actual aiogram SendMessage awaitable and mock only transport.
+    reply = AsyncMock(return_value=SimpleNamespace(message_id=94))
+    monkeypatch.setattr(Bot, "__call__", reply)
+    monkeypatch.setattr(
+        jobs, "configuration", lambda db: (True, "12345:fake", None, "test")
+    )
+    config = dict(
+        name="test",
+        adapter="Compatible",
+        model="vision",
+        endpoint="https://api.openai.com/v1/test",
+    )
+    assert client.post("/api/providers", json=config).is_success
+
+    async def download(self, file, destination):
+        Image.new("RGB", (500, 300), "white").save(destination, "JPEG")
+
+    monkeypatch.setattr(Bot, "download", download)
+
+    async def upload_photo():
+        async with Bot(token="12345:" + "a" * 35) as tg:
+            message = {
+                "message_id": 93,
+                "date": 1700000000,
+                "chat": {"id": 600, "type": "private"},
+                "from": {"id": 600, "is_bot": False, "first_name": "Example"},
+                "photo": [
+                    dict(file_id="image", file_unique_id="x", width=500, height=300)
+                ],
+            }
+            await bot.dp.feed_update(
+                tg, Update.model_validate(dict(update_id=42, message=message))
+            )
+
+    asyncio.run(upload_photo())
+
+    def provider(request):
+        assert (
+            "Khmer" in json.loads(request.content)["messages"][0]["content"][0]["text"]
+        )
+        finding = dict(
+            component_code="TRUCK_HOOD",
+            damage_type="គម្របម៉ាស៊ីនកំពិត",
+            severity="MODERATE",
+            description="ស្នាមកំពិត",
+            recommendation="ពិនិត្យគម្របម៉ាស៊ីន។",
+            bounding_box=[0.1, 0.2, 0.4, 0.3],
+        )
+        result = dict(vehicle_type="TRUCK", components=[], damages=[finding])
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(result)}}]}
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(provider), **kwargs),
+    )
+    calls = []
+
+    def telegram(request):
+        if request.url.path == "/bot12345:fake/deleteMessage":
+            assert calls == ["/bot12345:fake/sendPhoto"]
+            assert request.read() == b"chat_id=600&message_id=94"
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"ok": True})
+        assert request.url.path == "/bot12345:fake/sendPhoto"
+        body = request.read()
+        assert b"image/jpeg" in body and b'"message_id": 93' in body
+        assert (
+            "១. គម្របម៉ាស៊ីនកំពិត · មធ្យម".encode() in body
+            and "ពិនិត្យគម្របម៉ាស៊ីន។".encode() in body
+        )
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"ok": True})
+
+    def send(url, **kwargs):
+        with httpx.Client(transport=httpx.MockTransport(telegram)) as http:
+            return http.post(url, **kwargs)
+
+    import telegram_results
+
+    monkeypatch.setattr(telegram_results.telegram_client(), "post", send)
+    monkeypatch.setattr(jobs.notify, "delay", jobs.notify.run)
+    with Session() as db:
+        item = db.query(Inspection).one()
+    jobs.analyze(item.id, item.run)
+    reply.assert_awaited_once()
+    assert reply.await_args.args[0].text == ("បានទទួលរូបថតហើយ។ សូមរង់ចាំបន្តិច។")
+    assert calls == ["/bot12345:fake/sendPhoto", "/bot12345:fake/deleteMessage"]
+    with Session() as db:
+        assert db.get(Inspection, item.id).notified
+
+
+def test_delete_only_after_photo_and_retry_cleanup(client, monkeypatch):
+    from db import TelegramConfirmation, Photo
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import jobs
+
+    monkeypatch.setattr(
+        jobs, "configuration", lambda db: (True, "123:fake", None, "test")
+    )
+    with Session.begin() as db:
+        db.get(User, 1).telegram = "777"
+        item = Inspection(owner=1, source="telegram", status="PARTIAL")
+        db.add(item)
+        db.flush()
+        db.add(
+            TelegramConfirmation(
+                inspection=item.id, chat_id=777, bot_id=123, message_id=81
+            )
+        )
+        for mid in (71, 72):
+            db.add(
+                Photo(
+                    inspection=item.id,
+                    source="telegram",
+                    telegram_message_id=mid,
+                    sha=str(mid),
+                )
+            )
+    events = []
+    results = iter([None, "sendMessage", None, "sendPhoto"])
+    deleted = iter([False, True])
+
+    def deliver(token, chat, photo, ref, link):
+        events.append(photo.telegram_message_id)
+        return next(results)
+
+    def delete(token, receipt):
+        assert receipt.delivered and receipt.chat_id == 777
+        events.append(receipt.message_id)
+        return next(deleted)
+
+    monkeypatch.setattr(jobs, "deliver", deliver)
+    monkeypatch.setattr(jobs, "delete_confirmation", delete)
+    jobs.notify(item.id, item.run)
+    jobs.notify(item.id, item.run)
+    assert events == [71, 71, 72]
+    jobs.notify(item.id, item.run)
+    assert events == [71, 71, 72, 72, 81]
+    jobs.notify(item.id, item.run)
+    jobs.recover()
+    assert events == [71, 71, 72, 72, 81, 81]
+    with Session() as db:
+        assert db.query(TelegramConfirmation).count() == 0
+        assert db.get(Inspection, item.id).notified
+
+
+def test_single_border(monkeypatch, tmp_path):
+    import telegram_results
+    from db import Photo
+
+    monkeypatch.setattr(telegram_results, "storage", tmp_path)
+    Image.new("RGB", (640, 480), "#303030").save(tmp_path / "test", "PNG")
+    p = Photo(
+        id="test",
+        result={
+            "damages": [
+                {"severity": "CRITICAL", "bounding_box": [0.25, 0.25, 0.5, 0.5]}
+            ]
+        },
+    )
+    out = Image.open(io.BytesIO(telegram_results.annotated(p)))
+    # The left edge has one colored stroke, with no white inner line.
+    assert out.getpixel((161, 200))[0] > 120
+    assert all(max(out.getpixel((x, 200))) < 115 for x in range(163, 170))
+
+
+def test_fast_route(client, monkeypatch):
+    import httpx, json
+    from types import SimpleNamespace
+
+    gateway = "http://45.201.196.19:3003/v1/chat/completions"
+    monkeypatch.setenv("AI_HTTP_GATEWAY_ENDPOINT", gateway)
+    provider = Provider(
+        name="test", model="vision", adapter="Compatible", endpoint=gateway
+    )
+    assert not vision.fast_gateway(provider, "STANDARD")
+    assert not vision.fast_gateway(provider, "ADVANCED")
+    assert not vision.fast_gateway(
+        Provider(adapter="Compatible", endpoint="https://api.openai.com"), "FAST"
+    )
+
+    def response(req):
+        text = json.loads(req.content)["messages"][0]["content"][0]["text"]
+        assert "Khmer" in text and len(text) < 2500
+        finding = dict(
+            component_code="HOOD",
+            severity="MINOR",
+            damage_type="ស្នាមកំពិត",
+            bounding_box=[0.2, 0.2, 0.3, 0.3],
+            recommendation="ពិនិត្យ",
+        )
+        data = dict(
+            vehicle_type="TRUCK", components=["HOOD", "TRUCK_CABIN"], damages=[finding]
+        )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(data)}}]}
+        )
+
+    async def test():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as c:
+            result = await vision.request(c, provider, "test", "FAST", language="km")
+            assert result["components"][0]["code"] == "TRUCK_HOOD"
+            assert result["damages"][0]["component_code"] == "TRUCK_HOOD"
+            assert result["damages"][0]["description"] == "ស្នាមកំពិត"
+            assert result["damages"][0]["recommendation"] == "ពិនិត្យ"
+
+    asyncio.run(test())
+    with pytest.raises(ValueError):
+        vision.Result.model_validate(
+            vision.expand_fast(
+                dict(vehicle_type="TRUCK", components=["INVALID"], damages=[])
+            )
+        )
+
+    async def timeout(*args, **kwargs):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(vision, "request", timeout)
+    monkeypatch.setattr(vision, "prepare", lambda *args: "test")
+    _, result, attempts = asyncio.run(
+        vision.detect(
+            None,
+            main.Photo(id="test", sha="test"),
+            "FAST",
+            [provider],
+            policy=SimpleNamespace(retries=2, timeout=45),
+        )
+    )
+    assert (
+        not result and len(attempts) == 1 and attempts[0]["outcome"] == "TimeoutError"
+    )
+
+
+def test_astra_fast_khmer(monkeypatch):
+    import httpx, json
+
+    endpoint = "http://45.201.196.19:3003/v1/chat/completions"
+    monkeypatch.setenv("AI_HTTP_GATEWAY_ENDPOINT", endpoint)
+    p = Provider(model="codex/gpt-6.3-astra", adapter="Compatible", endpoint=endpoint)
+    assert not vision.local_khmer(p, "FAST", "en")
+    assert not vision.local_khmer(p, "FAST", None)
+    assert not vision.local_khmer(p, "STANDARD", "km")
+    assert not vision.local_khmer(p, "ADVANCED", "km")
+
+    def respond(req):
+        body = json.loads(req.content)
+        assert body["reasoning_effort"] == "none"
+        assert "thousandths" in body["messages"][0]["content"][0]["text"]
+        data = dict(
+            v="CONTAINER",
+            c=[2],
+            d=[
+                [2, 3, "dent", [260, 520, 250, 190], 1],
+                [0, 1, "ស្នាមផ្សេងទៀត", None],
+            ],
+        )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(data)}}]}
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as c:
+            return await vision.request(c, p, "test", "FAST", language="km")
+
+    first, second = asyncio.run(run())["damages"]
+    assert first["bounding_box"] == [0.26, 0.52, 0.25, 0.19]
+    assert first["component_code"] == "CONTAINER_LEFT_SIDE_PANEL"
+    assert first["damage_type"] == "ស្នាមកំពិត"
+    assert "ជម្រៅ" in first["recommendation"]
+    assert "បន្ទាន់" in first["safety_warning"]
+    assert second["bounding_box"] is None and second["damage_type"] == "ស្នាមផ្សេងទៀត"
+    for box in ([0.2, 0.1, 0.1, 0.1], [900, 0, 150, 100], [0, 0, 0, 100]):
+        data = dict(
+            vehicle_type="TRUCK",
+            components=[],
+            damages=[["HOOD", "MINOR", box, "scratch"]],
+        )
+        with pytest.raises(ValueError):
+            vision.Result.model_validate(vision.expand_fast(vision.unpack_damage(data)))
+
+
+def test_fast_codes_and_metadata():
+    data = dict(
+        v="CONTAINER",
+        c=[3, 17],
+        d=[[17, 4, "bent", [50, 200, 500, 300]]],
+        id="TEST",
+        q=1,
+    )
+    result = vision.Result.model_validate(
+        vision.expand_fast(vision.unpack_damage(data))
+    )
+    assert result.vehicle_identification["container_number"] == "TEST"
+    assert result.quality_issues
+    assert result.damages[0].component_code == "CONTAINER_BOTTOM_SIDE_RAILS"
+    assert result.damages[0].severity == "CRITICAL" and result.damages[0].safety_warning
+    for row in [
+        [-1, 3, "dent", None],
+        [2, 5, "dent", None],
+        [True, 1, "dent", None],
+        [2, 1, "dent"],
+    ]:
+        with pytest.raises(ValueError):
+            vision.unpack_damage(dict(data, d=[row]))
+
+
+def test_inspection_telegram_submitter_and_search(client):
+    with Session.begin() as db:
+        sender = User(
+            email="sender@example.org",
+            password=passwords.hash("test-only-long"),
+            role="inspector",
+            telegram="887766",
+            telegram_name="Sok Dara",
+            telegram_username="dara_test",
+        )
+        db.add(sender)
+        db.flush()
+        for source in ("telegram", "web"):
+            db.add(
+                Inspection(
+                    owner=sender.id,
+                    source=source,
+                    status="AI_COMPLETED",
+                    purpose="Damage scan",
+                    mode="FAST",
+                )
+            )
+    path = "/api/inspections"
+    rows = client.get(path).json()["items"]
+    assert "telegram_submitter" not in rows[0]
+    expected = dict(name="Sok Dara", username="dara_test", telegram="887766")
+    assert rows[1]["telegram_submitter"] == expected
+    for term in ("@Dara_test", "sok", "887766", rows[1]["ref"]):
+        result = client.get(path, params={"q": term, "status": "AI_COMPLETED"}).json()
+        assert result["total"] == 1
+        assert result["items"][0]["telegram_submitter"] == expected
+    assert client.get(path, params={"q": "dara%"}).json()["total"] == 0
+    sender_client = sign("sender")
+    assert sender_client.get(path, params={"q": "dara_test"}).json()["total"] == 0
+    assert all(
+        "telegram_submitter" not in row
+        for row in sender_client.get(path).json()["items"]
+    )
+    with Session.begin() as db:
+        sender = db.query(User).filter_by(telegram="887766").one()
+        sender.telegram_name = sender.telegram_username = None
+    result = client.get(path, params={"q": "887766"}).json()
+    assert result["items"][0]["telegram_submitter"] == dict(
+        name=None, username=None, telegram="887766"
+    )
+
+
+def test_inspection_thumbnail_scope_and_album(client):
+    from db import Photo
+
+    item = upload(client)
+    row = client.get("/api/inspections").json()["items"][0]
+    assert row["id"] == item and len(row["photo_ids"]) == 1
+    pid = row["photo_ids"][0]
+    path = f"/api/photos/{pid}?thumbnail=true"
+    thumb = client.get(path)
+    assert thumb.headers["content-type"] == "image/jpeg"
+    assert "private" in thumb.headers["cache-control"]
+    with Image.open(io.BytesIO(thumb.content)) as image:
+        assert image.size == (192, 96)
+    assert TestClient(main.app).get(path).status_code == 401
+    client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    )
+    driver = sign("driver")
+    assert driver.get(path).status_code == 404
+    assert driver.get("/api/inspections").json()["items"] == []
+    with Session.begin() as db:
+        db.get(Photo, pid).telegram_message_id = 21
+        db.add(
+            Photo(
+                id="album-first", inspection=item, sha="other", telegram_message_id=20
+            )
+        )
+    assert client.get("/api/inspections").json()["items"][0]["photo_ids"] == [
+        "album-first",
+        pid,
+    ]
+
+
+def test_khmer_photo_preview(client):
+    from db import Photo
+    from telegram_results import annotated
+
+    item = upload(client)
+    pid = client.get("/api/inspections").json()["items"][0]["photo_ids"][0]
+    path = f"/api/inspections/{item}/photos/{pid}/preview"
+    assert not client.get(path).json()["analyzed"]
+    assert client.get(path + "?image=true").status_code == 404
+    assert client.get(path.replace(pid, "missing")).status_code == 404
+    with Session.begin() as db:
+        photo = db.get(Photo, pid)
+        photo.result = dict(damages=[])
+    empty = client.get(path).json()
+    assert empty["analyzed"] and empty["findings"] == []
+    with Session.begin() as db:
+        photo = db.get(Photo, pid)
+        photo.telegram_language = "en"
+        photo.result = dict(
+            damages=[
+                dict(
+                    severity="MINOR",
+                    damage_type="Surface corrosion",
+                    description="Rust",
+                )
+            ]
+            * 6
+            + [
+                dict(
+                    severity="CRITICAL",
+                    damage_type="កំពិត",
+                    recommendation="ជួសជុល",
+                    bounding_box=[0.2, 0.2, 0.4, 0.4],
+                )
+            ]
+        )
+        expected = annotated(photo, khmer=True)
+    data = client.get(path).json()
+    rows = data["findings"]
+    assert data["urgent"] and len(rows) == 7
+    assert rows[0]["number"] == "១" and rows[0]["action"] == "ជួសជុល"
+    assert rows[0]["located"] and not rows[1]["located"]
+    assert rows[0]["box"] == [0.2, 0.2, 0.4, 0.4] and rows[1]["box"] is None
+    assert rows[1]["label"] == "ច្រេះលើផ្ទៃ" and "Rust" in rows[1]["original"]
+    assert client.get(path + "?image=true").content == expected
+    assert client.get(f"/api/photos/{pid}").content != expected
+    client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    )
+    driver = sign("driver")
+    for url in (path, path + "?image=true"):
+        assert "no-store" in client.get(url).headers["cache-control"]
+        assert TestClient(main.app).get(url).status_code == 401
+        assert driver.get(url).status_code == 404
+
+
+def test_live_monitor(client):
+    from starlette.websockets import WebSocketDisconnect
+    from db import Login
+
+    url = "/api/admin/live"
+    headers = {"origin": "http://testserver"}
+
+    def denied(c, origin):
+        with pytest.raises(WebSocketDisconnect):
+            with c.websocket_connect(url, headers=origin):
+                pytest.fail("unauthorized connection")
+
+    denied(client, {"origin": "https://wrong.example"})
+    denied(TestClient(main.app), headers)
+    client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    )
+    driver = sign("driver")
+    denied(driver, headers)
+    assert driver.get("/api/admin/monitor").status_code == 403
+    with client.websocket_connect(url, headers=headers) as ws:
+        initial = ws.receive_json()["revision"]
+        i = upload(driver)
+        web = ws.receive_json()["revision"]
+        assert web != initial
+        with Session() as db:
+            sender = User(
+                email="chat@example.org",
+                role="telegram",
+                password="!",
+                telegram="123456",
+                telegram_name="Dara",
+            )
+            db.add(sender)
+            db.flush()
+            pic = io.BytesIO()
+            Image.new("RGB", (300, 300), "red").save(pic, "PNG")
+            item = workflow.submit(
+                db, sender, [pic.getvalue()], "FAST", "test", source="telegram"
+            )
+        assert ws.receive_json()["revision"] != web
+        dashboard = client.get("/api/admin/monitor").json()
+        assert (
+            dashboard["today"]
+            == dashboard["submitters"]
+            == dashboard["active"]
+            == sum(dashboard["hourly"])
+            == 2
+        )
+        assert dashboard["telegram"] == 1
+        tg, web = dashboard["items"]
+        assert (
+            tg["submitter"] == "Dara"
+            and tg["id"] == item.id
+            and len(tg["photo_ids"]) == 1
+        )
+        assert web["submitter"] == "driver@example.org" and web["id"] == i
+        notices = client.get("/api/notices").json()
+        assert len(notices) == 2 and "Telegram · Dara" in notices[0]["message"]
+        assert not driver.get("/api/notices").json()
+        with Session.begin() as db:
+            db.query(Login).delete()
+        assert ws.receive()["type"] == "websocket.close"
+
+
+def test_browser_push(client, monkeypatch):
+    import browser_push as push
+    from db import PushDevice, PushDelivery
+    from requests import Response
+    import base64
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import serialization as ser
+
+    path = "/api/admin/push"
+    assert TestClient(main.app).get(path).status_code == 401
+    client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    )
+    driver = sign("driver")
+    assert driver.get(path).status_code == 403
+    key = client.get(path).json()["key"]
+    assert key == client.get(path).json()["key"]
+    pub = (
+        ec.generate_private_key(ec.SECP256R1())
+        .public_key()
+        .public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)
+    )
+    data = dict(
+        endpoint="https://jmt17.google.com/fcm/send/test",
+        keys=dict(
+            p256dh=base64.urlsafe_b64encode(pub).decode().rstrip("="),
+            auth=base64.urlsafe_b64encode(b"x" * 16).decode().rstrip("="),
+        ),
+        sound=True,
+    )
+    assert (
+        client.put(path, json=dict(data, endpoint="https://localhost/test")).status_code
+        == 422
+    )
+    assert client.put(path, json=data, headers={"x-csrf": "wrong"}).status_code == 403
+    assert client.put(path, json=data).is_success
+    assert client.put(path, json=data).is_success
+    assert client.get(path).json()["sound"]
+    queued = []
+    monkeypatch.setattr(push, "dispatch_push", queued.append)
+    i = upload(driver)
+    assert queued == [i]
+    with Session() as db:
+        device = db.query(PushDevice).one()
+        assert data["endpoint"] not in device.secret
+        assert db.query(PushDelivery).count() == 1
+    posted = []
+
+    def post(self, url, **kwargs):
+        posted.append((url, kwargs))
+        response = Response()
+        response.status_code = 201
+        response._content = b""
+        return response
+
+    monkeypatch.setattr(push.DirectSession, "post", post)
+    push.deliver(i)
+    assert len(posted) == 1
+    url, kwargs = posted[0]
+    assert url == data["endpoint"] and b"driver@example" not in kwargs["data"]
+    assert "vapid" in str(kwargs["headers"]).lower()
+    push.deliver()
+    assert len(posted) == 1
+    pic = io.BytesIO()
+    Image.new("RGB", (300, 300), "red").save(pic, "PNG")
+    with Session() as db:
+        sender = User(
+            email="t@example.org", role="telegram", password="!", telegram="1234"
+        )
+        db.add(sender)
+        db.flush()
+        telegram = workflow.submit(
+            db,
+            sender,
+            [pic.getvalue()],
+            "FAST",
+            "test",
+            source="telegram",
+            request_key="chat",
+        )
+        workflow.submit(
+            db,
+            sender,
+            [pic.getvalue()],
+            "FAST",
+            "test",
+            source="telegram",
+            request_key="chat",
+        )
+    assert queued == [i, telegram.id]
+    sent = []
+
+    def expired(device, key, body):
+        sent.append(body)
+        return 410
+
+    monkeypatch.setattr(push, "send", expired)
+    push.deliver()
+    assert sent == [dict(id=telegram.id, ref=telegram.ref(), source="telegram")]
+    assert not client.get(path).json()["enabled"]
+    assert client.put(path, json=data).is_success
+    upload(driver)
+    assert client.delete(path).is_success
+    push.deliver()
+    assert len(sent) == 1
+
+
+def test_notification_history_and_bulk_read(client):
+    from db import Notice
+
+    item = upload(client)
+    client.post(
+        "/api/users",
+        json=dict(email="driver@example.org", password="test-only-long", role="driver"),
+    )
+    driver = sign("driver")
+    path = "/api/notices/history"
+    assert TestClient(main.app).get(path).status_code == 401
+    with Session.begin() as db:
+        admin = db.query(User).filter_by(role="admin").one()
+        other = db.query(User).filter_by(role="driver").one()
+        for n in range(35):
+            db.add(Notice(owner=admin.id, inspection=item, message=f"ref-{n} · FAILED"))
+        db.add(Notice(owner=other.id, inspection=item, message="driver alert"))
+        db.add(Notice(owner=other.id, inspection=item, message="Admin · hidden"))
+    first = client.get(path + "?unread=true").json()
+    assert first["unread"] == 36 and len(first["items"]) == 30
+    cutoff = first["items"][0]["id"]
+    with Session.begin() as db:
+        db.add(Notice(owner=admin.id, inspection=item, message="newer"))
+    bulk = f"/api/notices/read-all?through={cutoff}"
+    assert client.post(bulk, headers={"x-csrf": "wrong"}).status_code == 403
+    assert client.post(bulk).json() == {"marked": 36}
+    assert client.post(bulk).json() == {"marked": 0}
+    assert [r["message"] for r in client.get("/api/notices").json()] == ["newer"]
+    history = client.get(path).json()
+    assert history["unread"] == 1 and not history["items"][0]["seen"]
+    assert all(r["seen"] for r in history["items"][1:])
+    older = client.get(path, params={"before": first["before"]}).json()
+    assert len(older["items"]) == 6 and older["before"] is None
+    assert not {r["id"] for r in first["items"]}.intersection(
+        r["id"] for r in older["items"]
+    )
+    assert len(client.get(path + "?group=uploads").json()["items"]) == 1
+    assert len(client.get(path + "?group=updates&q=ref-0").json()["items"]) == 1
+    assert not client.get(path + "?q=%25").json()["items"]
+    assert [r["message"] for r in driver.get(path).json()["items"]] == ["driver alert"]
+    assert driver.post("/api/notices/read-all?through=9999").json() == {"marked": 1}
+    assert client.get(path).json()["unread"] == 1
+    with Session() as db:
+        assert not db.query(Notice).filter_by(message="Admin · hidden").one().seen

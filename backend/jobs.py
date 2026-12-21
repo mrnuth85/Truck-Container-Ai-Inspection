@@ -1,0 +1,204 @@
+from telegram_config import configuration
+from db import Export, storage, PushDelivery
+import asyncio
+import time
+from telegram_results import deliver, delete_confirmation, warm_connection
+from db import TelegramConfirmation
+from celery import Celery
+from db import Session, Inspection, Photo, User, now, uid, env, audit
+from workflow import share
+from pipeline import process, locked
+
+app = Celery("sv", broker=env["REDIS_URL"])
+app.conf.update(
+    broker_transport_options={"global_keyprefix": "sv:", "visibility_timeout": 1800},
+    task_default_queue="sv.analysis",
+    task_ignore_result=True,
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
+    task_routes={
+        "jobs.export_pdf": {"queue": "sv.exports"},
+        "jobs.prepare_reply": {"queue": "sv.notifications"},
+        "jobs.browser_alerts": {"queue": "sv.notifications"},
+        "jobs.notify": {"queue": "sv.notifications"},
+        "jobs.recover": {"queue": "sv.notifications"},
+    },
+    beat_schedule={"recover": {"task": "jobs.recover", "schedule": 30.0}},
+)
+
+
+@app.task
+def prepare_reply():
+    warm_connection()
+
+
+@app.task(time_limit=1200)
+def analyze(id, run):
+    asyncio.run(process(id, run))
+    notify.delay(id, run)
+
+
+@app.task
+def browser_alerts(inspection=None):
+    from browser_push import deliver
+
+    deliver(inspection)
+
+
+@app.task
+def recover():
+    with Session.begin() as db:
+        for item in (
+            db.query(Inspection)
+            .filter(
+                Inspection.status.in_(["AI_PROCESSING", "AI_PRELIMINARY_COMPLETED"]),
+                Inspection.changed < now() - 1260,
+            )
+            .with_for_update()
+            .limit(50)
+        ):
+            item.run = uid()
+            item.status = "AI_QUEUED"
+            item.changed = now()
+            audit(db, None, "AI_QUEUED", item, "Recovered expired worker lease")
+        pending = [
+            (i.id, i.run)
+            for i in db.query(Inspection)
+            .filter(Inspection.status == "AI_QUEUED", Inspection.changed < now() - 30)
+            .limit(100)
+        ]
+        notifications = [
+            (i.id, i.run)
+            for i in db.query(Inspection)
+            .filter(
+                Inspection.source == "telegram",
+                Inspection.notified.is_(False),
+                Inspection.status.in_(["AI_COMPLETED", "FAILED", "PARTIAL"]),
+            )
+            .limit(100)
+        ]
+    with Session.begin() as db:
+        # Telegram only permits deletion within 48 hours.
+        db.query(TelegramConfirmation).filter(
+            TelegramConfirmation.created < now() - 48 * 3600
+        ).delete()
+        cleanups = [
+            r.inspection
+            for r in db.query(TelegramConfirmation).filter_by(delivered=True).limit(100)
+        ]
+        for job in db.query(Export).filter(Export.created < now() - 86400).limit(100):
+            for suffix in (".pdf", ".partial"):
+                (storage / (job.id + suffix)).unlink(missing_ok=True)
+            db.delete(job)
+        db.query(Export).filter(
+            Export.status == "processing", Export.updated < now() - 600
+        ).update({"status": "queued"})
+        exports = [
+            j.id
+            for j in db.query(Export)
+            .filter(Export.status == "queued", Export.updated < now() - 30)
+            .limit(50)
+        ]
+        pending_push = (
+            db.query(PushDelivery.id).filter(PushDelivery.due <= now()).first()
+        )
+    if pending_push:
+        browser_alerts.delay()
+    for key in exports:
+        export_pdf.delay(key)
+    for args in pending:
+        analyze.delay(*args)
+    for args in notifications:
+        notify.delay(*args)
+    for inspection in cleanups:
+        cleanup_confirmation(inspection)
+
+
+def cleanup_confirmation(inspection):
+    # Cleanup has its own transaction. A failed deletion cannot resend the result.
+    with Session.begin() as db:
+        receipt = (
+            db.query(TelegramConfirmation)
+            .filter_by(inspection=inspection, delivered=True)
+            .with_for_update()
+            .first()
+        )
+        if not receipt:
+            return
+        enabled, token, _, _ = configuration(db)
+        if enabled and token and delete_confirmation(token, receipt):
+            db.delete(receipt)
+
+
+@app.task
+def notify(id, run):
+    # Commit each successful photo before attempting the next one. The scheduler
+    # can retry an interrupted album without resending the completed photos.
+    while True:
+        with Session.begin() as db:
+            item = locked(db, id, run)
+            if (
+                not item
+                or item.source != "telegram"
+                or item.notified
+                or item.status not in ("AI_COMPLETED", "FAILED", "PARTIAL")
+            ):
+                return
+            user = db.get(User, item.owner)
+            enabled, token, _, _ = configuration(db)
+            if not enabled or not user.active or not user.telegram or not token:
+                return
+            pending = (
+                db.query(Photo)
+                .filter_by(inspection=id, source="telegram")
+                .filter(
+                    (Photo.telegram_sent_run.is_(None))
+                    | (Photo.telegram_sent_run != run)
+                )
+                .order_by(Photo.telegram_message_id, Photo.id)
+                .limit(2)
+                .all()
+            )
+            if not pending:
+                item.notified = True
+                return
+            photo = pending[0]
+            last = len(pending) == 1
+            link = (
+                share(db, item)
+                if last
+                and env.get("TELEGRAM_PUBLIC_BASE_URL", "").startswith("https://")
+                else ""
+            )
+            sending = time.time()
+            sent = deliver(token, user.telegram, photo, item.ref(), link)
+            print(
+                f"telegram_result inspection={id} language={photo.telegram_language} method={sent} boxes={sum(bool(d.get('bounding_box')) for d in (photo.result or {}).get('damages', []))} sending={sending:.3f} end={time.time():.3f}",
+                flush=True,
+            )
+            if not sent:
+                db.rollback()
+                return
+            photo.telegram_sent_run = run
+            receipt = db.get(TelegramConfirmation, id) if sent == "sendPhoto" else None
+            cleanup = (
+                receipt is not None
+                and str(receipt.chat_id) == user.telegram
+                and not receipt.delivered
+            )
+            if cleanup:
+                receipt.delivered = True
+            if last:
+                item.notified = True
+        if cleanup:
+            cleanup_confirmation(id)
+        if last:
+            return
+
+
+@app.task(time_limit=480)
+def export_pdf(key):
+    from pdf_export import generate
+
+    generate(key)

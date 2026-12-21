@@ -1,0 +1,6 @@
+Darwin arm64 3.13.9
+Synthetic 3200x2400 JPEG, 10 runs each, no external calls
+Decode and validate median 64.4 ms, max 66.4 ms
+FAST median 106.3 ms, max 106.7 ms
+STANDARD median 155.5 ms, max 157.4 ms
+ADVANCED median 203.9 ms, max 210.2 ms

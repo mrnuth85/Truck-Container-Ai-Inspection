@@ -1,0 +1,23 @@
+{
+  "name": "sv-inspector",
+  "private": true,
+  "scripts": {
+    "build": "next build",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild app/preview-test.cjs --bundle --jsx=automatic --platform=node --packages=external --outfile=.test-ssr.cjs && node .test-ssr.cjs && node push-test.cjs"
+  },
+  "dependencies": {
+    "next": "15.5.18",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "qrcode.react": "4.2.0",
+    "lucide-react": "0.468.0"
+  },
+  "devDependencies": {
+    "typescript": "5.8.3",
+    "@types/react": "19.1.9",
+    "@types/node": "22.15.30",
+    "@types/react-dom": "19.1.7",
+    "esbuild": "0.25.12"
+  }
+}

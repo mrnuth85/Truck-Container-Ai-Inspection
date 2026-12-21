@@ -1,0 +1,273 @@
+'use client';
+
+import { useState, useEffect } from 'react';
+import { ScanLine, LoaderCircle, ClipboardCheck, Wrench, Activity, ChartColumn, Users, Settings, ClipboardList, LogOut, Sun, Moon, Languages, Plus, ArrowUpRight, Search, ShieldCheck, ArrowLeft } from 'lucide-react';
+import { api, fields, tokens, Row, date, label, busy } from './api';
+import {Account} from './operations';
+import Analytics from './analytics'
+import Report from './report';
+import Telegram from './telegram';
+import TelegramGallery from './telegram-gallery';
+import Monitor,{useLiveAdmin} from './monitor';
+import { Send, LayoutDashboard } from 'lucide-react';
+import Admin from './admin';
+import InspectionPhoto from './inspection-photo';
+import {pages, readRoute, routePath, endpoints, type AdminPage} from './routes';
+const tabs = {
+  monitor:['Live dashboard','ផ្ទាំងតាមដានផ្ទាល់',LayoutDashboard],
+  inspections: ['Inspections','ការត្រួតពិនិត្យ',ClipboardList],
+  'fleet-reports':['Fleet reports','របាយការណ៍',ChartColumn],
+  telegram:['Telegram bot','បូត Telegram',Send],
+  'ai-providers':['AI providers','អ្នកផ្តល់ AI',Settings],
+  performance:['Performance','ប្រសិទ្ធភាព',Activity],
+  users:['Users','អ្នកប្រើប្រាស់',Users],
+  'audit-log':['Audit log','កំណត់ហេតុ',ShieldCheck]
+} as const;
+const brand = <div className="brand"><ScanLine size={32} /><div>SV Trucking<small>Damage Inspector</small></div></div>;
+export default function Page() {
+  const [route,setRoute] = useState(()=>readRoute('/', false,false));
+  const {page:tab,id,telegram,create}=route;
+  const [fromList,setFromList]=useState(false);
+  const [reset,setReset]=useState('');
+  const [user, setUser] = useState<Row | null>(null),
+    [loading, setLoading] = useState(true),
+    [shared, setShared] = useState(false);
+  const
+    [error, setError] = useState(''),
+    [dark, setDark] = useState(false),
+    [km, setKm] = useState(false);
+  const [list, setList] = useState<Row>({
+      counts: {},
+      items: []
+    }),
+    [data, setData] = useState<Row[]>([]);
+  const [query, setQuery] = useState(''),
+    [status, setStatus] = useState(''),
+    [page, setPage] = useState(1),
+    [detail, setDetail] = useState<Row | null>(null),
+    [adding, setAdding] = useState(false),
+    [working, setWorking] = useState(false),
+    [rev, setRev] = useState(0);
+  const tr = (a: string, b: string) => km ? b : a;
+  const refresh = () => setRev(x => x + 1);
+  const admin = ['admin', 'administrator'].includes(user?.role);
+  const liveAdmin=useLiveAdmin(admin);
+  const listRevision=tab==='inspections' && !id ? liveAdmin.revision : 0;
+  const edit = admin || ['inspector', 'supervisor', 'driver'].includes(user?.role);
+  async function run(fn: () => Promise<void>) {
+    setWorking(true);
+    setError('');
+    try {
+      await fn();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setWorking(false);
+    }
+  }
+  async function init() {
+    if(location.hash.startsWith('#reset=')){
+      setReset(location.hash.slice(7))
+      history.replaceState(null,'',location.pathname)
+      return
+    }
+    const token = location.hash.startsWith('#share=') ? location.hash.slice(7) : '';
+    if (token) {
+      tokens('', token);
+      setShared(true);
+      setDetail(await api('shared'));
+      return;
+    }
+    const res = await fetch('/api/me');
+    if (res.ok) {
+      const u = await res.json();
+      setUser(u);
+      const legacy=location.hash.match(/^#inspection=(\d+)$/);
+      const manager=['admin','administrator'].includes(u.role);
+      const initial=readRoute(legacy?'/inspections/'+legacy[1]:location.pathname,manager,manager || ['inspector','supervisor','driver'].includes(u.role));
+      if(legacy || location.pathname!==routePath(initial))history.replaceState(null,'',routePath(initial));
+      setRoute(initial);
+      setFromList(!!history.state?.fromList);
+      tokens(u.csrf);
+    } else if (res.status !== 401) throw Error('Service unavailable');
+  }
+  useEffect(() => {
+    setDark(localStorage.theme === 'dark');
+    setKm(localStorage.lang === 'km');
+    run(init).finally(() => setLoading(false));
+  }, []);
+  useEffect(() => {
+    if (!user || tab==='monitor' || tab==='telegram' || tab==='fleet-reports' || create) return;
+    let live = true;
+    const timer = setTimeout(async () => {
+      try {
+        if (tab === 'inspections') {
+          const result = await api(id ? 'inspections/' + id : 'inspections?' + new URLSearchParams({
+            q:query,status,page:String(page)
+          }));
+          if(live){
+            if(id)setDetail(result);else setList(result);
+          }
+        } else {
+          const rows = await api(endpoints[tab]);
+          if (live) setData(rows);
+        }
+      } catch (e) {
+        if (live) setError((e as Error).message);
+      }
+    }, 150);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [tab, user, query, page, status, id, rev, create, listRevision]);
+  useEffect(() => {
+    if (!user || tab !== 'inspections' || create || !(id ? busy.includes(detail?.status) : list.items.some((i: Row) => busy.includes(i.status)))) return;
+    if (id && window.EventSource) {
+      const events = new EventSource('/api/inspections/' + id + '/progress');
+      let fallback: number | undefined;
+      events.onmessage = event => {
+        if (!busy.includes(JSON.parse(event.data).status)) events.close();
+        refresh();
+      };
+      events.onerror = () => {
+        events.close();
+        fallback = window.setInterval(refresh, 3000);
+      };
+      return () => {
+        events.close();
+        clearInterval(fallback);
+      };
+    }
+    const timer = setInterval(refresh, 3000);
+    return () => clearInterval(timer);
+  }, [tab, user, id, detail?.status, list, create]);
+  function change(next:typeof route, origin:boolean) {
+    setRoute(next);
+    setFromList(origin);
+    setDetail(null);
+    setAdding(false);
+    setData([]);
+    setError('');
+    window.scrollTo(0,0);
+  }
+  function navigate(path:string, replace=false) {
+    const next=readRoute(path,admin,edit);
+    const fromList=!!next.telegram && tab==='inspections';
+    history[replace?'replaceState':'pushState']({fromList},'',routePath(next));
+    change(next,fromList);
+  }
+  function open(n:number) {
+    navigate(n?'/inspections/'+n:'/inspections',create);
+  }
+  useEffect(()=>{
+    if(!user)return;
+    const restore=()=>change(readRoute(location.pathname,admin,edit),!!history.state?.fromList);
+    window.addEventListener('popstate',restore);
+    return ()=>window.removeEventListener('popstate',restore);
+  },[user,admin,edit]);
+  const title = create ? tr('New inspection','ការត្រួតពិនិត្យថ្មី') : telegram ? tr('Telegram uploads','រូបថត Telegram') : tabs[tab][km ? 1 : 0];
+  useEffect(()=>{
+    if(user)document.title=(detail?.ref || title)+' · SV Damage Inspector';
+  },[user,title,detail?.ref]);
+  const count = (...states: string[]) => states.reduce((n, s) => n + (list.counts[s] || 0), 0);
+  const alert = error && <div className="error" role="alert">{error}<button onClick={() => setError('')}>×</button></div>;
+  const tools = <div className="row"><button type="button" onClick={() => {
+      localStorage.lang = km ? 'en' : 'km';
+      setKm(!km);
+    }}><Languages size={16} />{km ? 'English' : 'ខ្មែរ'}</button><button type="button" aria-label="Theme" onClick={() => {
+      localStorage.theme = dark ? 'light' : 'dark';
+      setDark(!dark);
+    }}>{dark ? <Sun size={16} /> : <Moon size={16} />}</button></div>;
+  if (loading) return <main className="center">Loading…</main>;
+  if(reset)return <main className="center"><form className="panel login" onSubmit={e=>{
+    e.preventDefault()
+    const f=fields(e.currentTarget)
+    run(async()=>{
+      if(f.password!==f.confirm)throw Error('Passwords do not match')
+      await api('reset',{token:reset,password:f.password})
+      location.replace('/')
+    })
+  }}>{brand}<h1>Reset password</h1>{alert}
+  <label>New password<input type="password" name="password" minLength={12} autoComplete="new-password" required/></label>
+  <label>Confirm password<input type="password" name="confirm" minLength={12} autoComplete="new-password" required/></label>
+  <button className="primary" disabled={working}>Set password</button><a href="/">Back to sign in</a></form></main>
+  if (shared) return <main className="shared">{brand}{alert}{detail && <Report item={detail} run={run} refresh={refresh} />}</main>;
+  if (!user) return <main className="center" data-dark={dark}><form className="panel login" onSubmit={e => {
+      e.preventDefault();
+      const values = fields(e.currentTarget);
+      run(async () => {
+        await api('login', values);
+        await init();
+      });
+    }}>{brand}<h1>{tr('Sign in', 'ចូលប្រើ')}</h1>{alert}<label>{tr('Email', 'អ៊ីមែល')}<input name="email" autoComplete="username" type="email" required /></label><label>{tr('Password', 'ពាក្យសម្ងាត់')}<input name="password" autoComplete="current-password" type="password" required /></label><button disabled={working} className="primary">{tr('Sign in', 'ចូលប្រើ')} →</button><footer>{tools}</footer></form></main>;
+  return <div className="shell" data-dark={dark}>
+ <aside>{brand}<nav aria-label={tr('Main navigation','ម៉ឺនុយ')}>
+ {pages.map(key=>{
+   if(!admin && key!=='inspections' && key!=='fleet-reports')return null;
+   const [en,kh,Icon]=tabs[key];
+   const group=key===(admin?'monitor':'inspections')?tr('Workspace','កន្លែងធ្វើការ'):key==='telegram'?tr('Integrations','ការតភ្ជាប់'):key==='users'?tr('Administration','រដ្ឋបាល'):'';
+   return <div key={key}>{group && <small className="navGroup">{group}</small>}
+     <a href={'/'+key} aria-current={tab===key?'page':undefined} onClick={e=>{
+       if(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)return;
+       e.preventDefault();
+       if(key===tab&&!id&&!telegram&&!create){refresh();return}
+       navigate('/'+key);
+     }}><Icon size={18}/>{km?kh:en}</a></div>
+ })}</nav><div className="account"><strong>{user.email}</strong><small>{label(user.role)}</small><button onClick={() => run(async () => {
+          await api('logout', {});
+          location.replace('/');
+        })}><LogOut size={16} />{tr('Sign out', 'ចាកចេញ')}</button></div></aside>
+ <main><header><span>{tr('Workspace','កន្លែងធ្វើការ')}　/　<strong>{title}</strong></span><Account km={km} adminId={admin?user.id:undefined} revision={admin?liveAdmin.revision:undefined} run={run} open={open}/>{tools}</header>{alert}
+ {(id>0 || create) && <button className="back" onClick={() => open(0)}><ArrowLeft size={16} /> {tr('All inspections', 'ការត្រួតពិនិត្យទាំងអស់')}</button>}
+ {!id && <div className="spread pageTitle"><h1>{title}</h1>{tab==='inspections' && !create && edit && <button className="primary" onClick={() => navigate('/inspections/new')}><Plus size={17} />{tr('New inspection', 'ការត្រួតពិនិត្យថ្មី')}</button>}</div>}
+ {(adding||create) && <form onChange={e=>delete e.currentTarget.dataset.request} className="panel grid" onSubmit={e => {
+        e.preventDefault();
+        const form=e.currentTarget
+        const f = new FormData(form);
+        form.dataset.request ||= crypto.randomUUID()
+        const key=form.dataset.request
+        if (id) f.set('existing', String(id));
+        run(async () => {
+          const row = await api('inspections', f,'POST',key);
+          open(row.id);
+          refresh();
+        });
+      }}>
+ <label>{tr('Purpose', 'គោលបំណង')}<input name="purpose" required defaultValue={detail?.purpose || 'Condition inspection'} /></label>
+ <label>{tr('Analysis mode', 'របៀបវិភាគ')}<select name="mode" defaultValue={detail?.mode || user.default_mode}>{['FAST', 'STANDARD', 'ADVANCED'].map(x => <option key={x}>{x}</option>)}</select></label>
+ <label className="wide">JPEG · PNG · WebP · 12 MB per photo<input type="file" multiple name="files" accept="image/jpeg,image/png,image/webp" required /></label>
+ <div className="row"><button disabled={working} className="primary">{working ? 'Uploading…' : tr('Start analysis', 'ចាប់ផ្ដើមវិភាគ')}</button><button type="button" onClick={() => create ? open(0) : setAdding(false)}>{tr('Cancel', 'បោះបង់')}</button></div></form>}
+ {create ? null : telegram && admin ? <TelegramGallery key={telegram} telegram={telegram} km={km} backLabel={fromList?tr('Back to inspections','ត្រឡប់ទៅការត្រួតពិនិត្យ'):undefined} back={()=>navigate(fromList?'/inspections':'/telegram')}/>
+ : tab==='telegram' && admin ? <Telegram km={km} navigate={navigate}/>
+ : tab==='monitor' && admin ? <Monitor {...liveAdmin} km={km} open={open} navigate={navigate}/>
+ : tab==='fleet-reports'?<Analytics run={run}/>
+ : tab !== 'inspections' ? <Admin key={tab} tab={tab as AdminPage} rows={data} run={run} refresh={refresh} user={user} />
+ : id ? detail && <Report item={detail} user={user} run={run} refresh={refresh} add={() => setAdding(!adding)} /> : <>
+ <section className="stats inspectionStats">{([
+  [tr('All inspections', 'សរុប'), count(...Object.keys(list.counts)), ClipboardList],
+  [tr('Analyzing', 'កំពុងវិភាគ'), count(...busy), LoaderCircle],
+  [tr('In review', 'កំពុងពិនិត្យ'), count('PENDING_REVIEW', 'UNDER_REVIEW'), ClipboardCheck],
+  [tr('Open repairs', 'កំពុងជួសជុល'), count('REPAIR_REQUIRED', 'REPAIR_IN_PROGRESS'), Wrench]
+ ] as const).map(([name,n,Icon])=><article key={name}><div><small>{name}</small><strong>{n}</strong></div><Icon size={20}/></article>)}</section>
+ {list.ready === false && <p className="warning">{tr('AI analysis needs an enabled vision provider.', 'ត្រូវការអ្នកផ្តល់ AI សម្រាប់ការវិភាគ។')}</p>}
+ <section className="panel inspectionList"><div className="spread"><div className="row searchBox"><Search size={17} /><input aria-label="Search" placeholder={admin ? tr('Inspection or Telegram account','ការត្រួតពិនិត្យ ឬគណនី Telegram') : tr('Reference or purpose', 'ស្វែងរក')} value={query} onChange={e => {
+                setQuery(e.target.value);
+                setPage(1);
+              }} /></div><select aria-label="Status" value={status} onChange={e => {
+              setStatus(e.target.value);
+              setPage(1);
+            }}><option value="">{tr('All statuses', 'ស្ថានភាពទាំងអស់')}</option>{Object.keys(list.counts).map(s => <option key={s} value={s}>{label(s)}</option>)}</select></div>
+ <div className="scroll"><table><thead><tr>{[tr('Photo','រូបថត'),tr('Reference','លេខយោង'), ...(admin ? [tr('Submitted by', 'ផ្ញើដោយ')] : []), tr('Purpose','គោលបំណង'),tr('Mode','របៀប'),tr('Created','កាលបរិច្ឆេទ'),tr('Status','ស្ថានភាព'), ''].map(x => <th key={x}>{x}</th>)}</tr></thead><tbody>{list.items.map((i: Row) => <tr key={i.id}><td><InspectionPhoto item={i} km={km}/></td><td><a className="refLink" href={'/inspections/'+i.id} onClick={e=>{if(!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey){e.preventDefault();open(i.id)}}}>{i.ref}</a></td>
+ {admin && <td>{i.telegram_submitter ?
+   <button className="link tgSubmitter" onClick={()=>navigate('/telegram/accounts/'+i.telegram_submitter.telegram)}>
+     <Send size={14} aria-hidden="true"/>
+     <span><bdi>{i.telegram_submitter.name || (i.telegram_submitter.username ? '@'+i.telegram_submitter.username : 'Telegram')}</bdi>
+       <small>{i.telegram_submitter.name && i.telegram_submitter.username ? '@'+i.telegram_submitter.username : 'ID '+i.telegram_submitter.telegram}</small>
+     </span>
+   </button> : <small>{i.source === 'telegram' ? tr('Telegram · Unknown','Telegram · មិនស្គាល់') : tr('Web','គេហទំព័រ')}</small>}</td>}
+ <td>{i.purpose}</td><td><span className="modeText">{i.mode}</span></td><td><time>{date(i.created).split(', ')[0]}<small>{date(i.created).split(', ')[1]}</small></time></td><td><span className={'tag ' + i.status}>{label(i.status)}</span></td><td><button aria-label="Open report" onClick={() => open(i.id)}><ArrowUpRight size={15} /></button></td></tr>)}</tbody></table></div>
+ {!list.items.length && <p className="empty">{tr('No inspections found', 'មិនមានការត្រួតពិនិត្យ')}</p>}
+ <footer className="spread"><small>{list.total || 0} {tr(list.total===1?'record':'records', 'កំណត់ត្រា')}</small><div className="row"><button aria-label="Previous page" disabled={page === 1} onClick={() => setPage(page - 1)}>←</button>{page}<button aria-label="Next page" disabled={page * 20 >= list.total} onClick={() => setPage(page + 1)}>→</button></div></footer></section></>}
+ </main></div>;
+}

@@ -1,0 +1,327 @@
+"""Render a private reply without changing the stored evidence."""
+
+from functools import lru_cache
+import io
+import json
+import re
+import threading
+import time
+
+import httpx
+from PIL import Image, ImageDraw, ImageOps, features
+
+from db import storage
+from pdf_export import font
+
+# Severity order also controls which findings appear first in a short caption.
+LEVELS = {
+    "CRITICAL": ("បន្ទាន់", "#a60c39"),
+    "MAJOR": ("ធ្ងន់", "#d33721"),
+    "MODERATE": ("មធ្យម", "#b15900"),
+    "MINOR": ("ស្រាល", "#007765"),
+    "UNKNOWN": ("មិនច្បាស់", "#4a5b75"),
+}
+
+
+def number(value, km):
+    return (
+        str(value).translate(str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩"))
+        if km
+        else str(value)
+    )
+
+
+def short(value, limit):
+    text = " ".join((value or "").split())
+    text = re.sub(r"(?i)https?://\S+|www\.\S+|@\w+", "", text).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def localized(value, khmer):
+    return value and (not khmer or re.search("[ក-៿]", value))
+
+
+def findings(photo):
+    return sorted(
+        (photo.result or {}).get("damages", []),
+        key=lambda d: list(LEVELS).index(d["severity"]),
+    )
+
+
+# Older inspections stored English labels. Keep their full notes available.
+LEGACY_LABELS = {
+    "Bent and distorted upper rail": "របារខាងលើកោង និងខូចទ្រង់ទ្រាយ",
+    "Buckling and lower-edge deformation": "ប៉ោង និងខូចទ្រង់ទ្រាយគែមខាងក្រោម",
+    "Buckling and lower-edge separation": "ប៉ោង និងរបើកគែមខាងក្រោម",
+    "Extensive abrasion and paint loss": "កកិត និងរបកថ្នាំយ៉ាងច្រើន",
+    "Extensive side panel buckling and denting": "បន្ទះចំហៀងប៉ោង និងកំពិតយ៉ាងខ្លាំង",
+    "Heavy corrosion and lower-end deterioration": "ច្រេះខ្លាំង និងខូចផ្នែកខាងក្រោម",
+    "Large side panel rupture": "បន្ទះចំហៀងរហែកធំ",
+    "Secondary side panel puncture": "បន្ទះចំហៀងធ្លុះមួយកន្លែងទៀត",
+    "Severe bending and displacement": "កោងខ្លាំង និងរបូតពីទីតាំងដើម",
+    "Severe buckling and deformation": "ប៉ោងខ្លាំង និងខូចទ្រង់ទ្រាយ",
+    "Surface corrosion": "ច្រេះលើផ្ទៃ",
+}
+
+
+def preview_findings(photo):
+    items = findings(photo)
+    rows = []
+    for n, d in enumerate(items, 1):
+        level, color = LEVELS[d["severity"]]
+        label = d.get("damage_type") or ""
+        description = d.get("description")
+        action = d.get("recommendation")
+        original = [
+            v for v in (label, description, action) if v and not localized(v, True)
+        ]
+        if not localized(label, True):
+            label = LEGACY_LABELS.get(
+                label, description if localized(description, True) else "ចំណុចខូច"
+            )
+        rows.append(
+            dict(
+                number=number(n, True),
+                level=level,
+                color=color,
+                label=label,
+                located=bool(d.get("bounding_box")),
+                box=d.get("bounding_box"),
+                description=(
+                    description
+                    if description != label and localized(description, True)
+                    else None
+                ),
+                action=action if localized(action, True) else None,
+                original=list(dict.fromkeys(original)),
+            )
+        )
+    result = photo.result or {}
+    extra = result.get("review_candidates", [])
+    return dict(
+        analyzed=bool(result),
+        findings=rows,
+        urgent=any(
+            d["severity"] == "CRITICAL" or d.get("safety_warning")
+            for d in items + extra
+        ),
+        review=bool(extra or result.get("quality_issues")),
+    )
+
+
+def caption(photo, ref, link=""):
+    km = photo.telegram_language != "en"
+    items = findings(photo)
+    lines = [f"AI · {ref}"]
+    if not photo.result:
+        lines.append(
+            "វិភាគមិនបាន។ សូមផ្ញើរូបច្បាស់ម្ដងទៀត។"
+            if km
+            else "Analysis failed. Please resend a clear photo."
+        )
+    elif not items:
+        lines.append(
+            "មិនឃើញការខូចខាតច្បាស់ក្នុងរូបនេះ។"
+            if km
+            else "No clear damage detected in this photo."
+        )
+    else:
+        for n, d in enumerate(items, 1):
+            level = LEVELS[d["severity"]][0] if km else d["severity"].title()
+            label = d.get("damage_type")
+            if not localized(label, km):
+                label = d.get("description")
+            if not localized(label, km):
+                label = "ចំណុចខូច" if km else "Damage"
+            position = (
+                ""
+                if d.get("bounding_box")
+                else (" · ទីតាំងមិនច្បាស់" if km else " · Location uncertain")
+            )
+            action = d.get("recommendation")
+            if not localized(action, km):
+                action = (
+                    "សូមឱ្យជាងពិនិត្យផ្ទាល់។" if km else "Have a technician inspect this area."
+                )
+            line = f"{number(n,km)}. {short(label,40)} · {level}{position}\n   → {short(action,80)}"
+            if n > 5 or len(("\n".join(lines + [line])).encode("utf-16-le")) > 1700:
+                remaining = len(items) - n + 1
+                lines.append(
+                    f"នៅសល់ {number(remaining,km)} ចំណុចទៀត។"
+                    if km
+                    else f"{remaining} more findings."
+                )
+                break
+            lines.append(line)
+    if photo.result:
+        extra = photo.result.get("review_candidates", [])
+        if any(
+            d["severity"] == "CRITICAL" or d.get("safety_warning")
+            for d in items + extra
+        ):
+            lines.append(
+                "⚠️ សូមឱ្យជាងពិនិត្យជាបន្ទាន់។"
+                if km
+                else "⚠️ Urgent in-person inspection needed."
+            )
+        elif extra or photo.result.get("quality_issues"):
+            lines.append(
+                "សូមពិនិត្យផ្ទាល់ និងថតបន្ថែម។"
+                if km
+                else "Check in person and provide more views."
+            )
+        else:
+            lines.append("សូមផ្ទៀងផ្ទាត់ផ្ទាល់។" if km else "Confirm in person.")
+    if link and len("\n".join(lines + [link]).encode("utf-16-le")) <= 2048:
+        lines.append(link)
+    return "\n".join(lines)
+
+
+def annotated(photo, *, khmer=None, telegram_padding=True):
+    with Image.open(storage / photo.id) as original:
+        original.thumbnail((1800, 1800))
+        image = ImageOps.exif_transpose(original).convert("RGB")
+    w, h = image.size
+    # Pad unusually long images to Telegram's supported aspect ratio.
+    if telegram_padding and max(w, h) > 15 * min(w, h):
+        image = ImageOps.pad(
+            image, (max(w, h // 15 + 1), max(h, w // 15 + 1)), color="#17232c"
+        )
+    dx, dy = (image.width - w) // 2, (image.height - h) // 2
+    draw = ImageDraw.Draw(image)
+    size = max(14, round(max(w, h) / 38))
+    width = max(3, size // 6)
+    km = photo.telegram_language != "en" if khmer is None else khmer
+    labels = []
+    for n, d in enumerate(findings(photo), 1):
+        if not d.get("bounding_box"):
+            continue
+        x, y, bw, bh = d["bounding_box"]
+        left, top = dx + round(x * w), dy + round(y * h)
+        right, bottom = dx + round((x + bw) * w), dy + round((y + bh) * h)
+        level, color = LEVELS[d["severity"]]
+        draw.rectangle((left, top, right, bottom), outline=color, width=width)
+        text = f"{number(n,km)}  {level if km else d['severity'].title()}"
+        if km and not features.check("raqm"):
+            text = str(n)
+        face = font(size, km and len(text) > 2)
+        x0, y0, x1, y1 = draw.textbbox((0, 0), text, font=face)
+        tw, th = x1 - x0 + size, y1 - y0 + size // 2
+        positions = [
+            (left, top - th),
+            (left, bottom),
+            (right - tw, top - th),
+            (right - tw, bottom),
+            (left, top),
+            (right - tw, bottom - th),
+        ]
+        for a, b in positions:
+            a, b = max(0, min(a, image.width - tw)), max(0, min(b, image.height - th))
+            if all(
+                a + tw <= l or b + th <= t or a >= r or b >= bt
+                for (l, t, r, bt), *_ in labels
+            ):
+                break
+        labels.append(
+            (
+                (a, b, a + tw, b + th),
+                color,
+                text,
+                face,
+                (a + size // 2 - x0, b + size // 4 - y0),
+            )
+        )
+    for rect, color, text, face, point in labels:
+        draw.rounded_rectangle(rect, radius=width, fill=color)
+        draw.text(point, text, font=face, fill="white")
+    buf = io.BytesIO()
+    fast = getattr(photo, "model", None) == "codex/gpt-6.3-astra" and km
+    image.save(buf, "JPEG", quality=82 if fast else 90, optimize=fast)
+    return buf.getvalue()
+
+
+@lru_cache(maxsize=1)
+def telegram_client():
+    # HTTPX shares connections between notification threads.
+    return httpx.Client(
+        trust_env=False,
+        limits=httpx.Limits(max_keepalive_connections=2, keepalive_expiry=45),
+    )
+
+
+_warm_lock = threading.Lock()
+_warm_until = 0.0
+
+
+def warm_connection():
+    """Overlap DNS and TLS with inference, at most once per burst of photos."""
+    global _warm_until
+    if not _warm_lock.acquire(blocking=False):
+        return
+    try:
+        if time.monotonic() < _warm_until:
+            return
+        _warm_until = time.monotonic() + 20
+        # The API root redirects. Stay on the Telegram origin and avoid bot calls.
+        telegram_client().get(
+            "https://api.telegram.org/", follow_redirects=False, timeout=2
+        )
+    except httpx.HTTPError:
+        # Delivery can open its own connection if warm-up fails.
+        return
+    finally:
+        _warm_lock.release()
+
+
+def deliver(token, chat, photo, ref, link=""):
+    data = {"chat_id": chat}
+    if photo.telegram_message_id:
+        data["reply_parameters"] = json.dumps(
+            {
+                "message_id": photo.telegram_message_id,
+                "allow_sending_without_reply": True,
+            }
+        )
+    text = caption(photo, ref, link)
+    try:
+        jpeg = annotated(photo) if photo.result else None
+    except OSError:
+        jpeg = None
+    method = "sendPhoto" if jpeg else "sendMessage"
+    data["caption" if jpeg else "text"] = text
+    files = {"photo": ("inspection.jpg", jpeg, "image/jpeg")} if jpeg else None
+    try:
+        response = telegram_client().post(
+            f"https://api.telegram.org/bot{token}/{method}",
+            data=data,
+            files=files,
+            timeout=25,
+        )
+        return (
+            method
+            if response.is_success and response.json().get("ok") is True
+            else None
+        )
+    except (httpx.HTTPError, ValueError):
+        # Telegram includes the secret in the request URL. Never log that URL.
+        return False
+
+
+def delete_confirmation(token, receipt):
+    if token.partition(":")[0] != str(receipt.bot_id):
+        return False
+    try:
+        response = telegram_client().post(
+            f"https://api.telegram.org/bot{token}/deleteMessage",
+            data={"chat_id": str(receipt.chat_id), "message_id": receipt.message_id},
+            timeout=5,
+        )
+        data = response.json()
+        return data.get("ok") is True or (
+            response.status_code == 400
+            and "message to delete not found" in data.get("description", "").lower()
+        )
+    except (httpx.HTTPError, ValueError):
+        return False
