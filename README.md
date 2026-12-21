@@ -1,34 +1,194 @@
 # SV AI Damage Inspector
 
-A local development build for SV Trucking. The application uses the existing Docker containers `mysql-container` and `Redis-On-Mac`. Only the web gateway publishes a port, on loopback at [localhost:8087](http://localhost:8087). See [implementation and test status](docs/status.md) before using real fleet photographs.
+Inspect vehicle photos from a browser or Telegram, review annotated damage and Khmer or English findings, and export inspection reports. This guide runs the application locally with Docker and **reuses your existing MySQL and Redis containers**.
 
-## Start on macOS
+[Install](#1-prepare-docker) · [Database and Redis](#2-choose-your-database-setup) · [First login](#3-start-and-verify) · [AI providers](#4-configure-a-vision-provider) · [Telegram](#5-connect-the-telegram-bot) · [Troubleshooting](#troubleshooting)
 
-**Double-click Start.command** in this folder. Docker Desktop with Compose v2.24 or newer is required. The launcher opens the site after the web, API, MySQL, Redis and worker checks pass. No local Python, Node.js or Make installation is needed.
+> **Already installed?** Start Docker and double-click `Start.command` on macOS. Keep your existing `.env`. Open [localhost:8087](http://localhost:8087) after verification finishes.
 
-The equivalent command in Terminal from this folder is
+## 1. Prepare Docker
+
+Use Docker Desktop on macOS or Docker Engine with Compose v2.24+ on Linux. The terminal scripts use a POSIX shell, Bash, curl and lsof. Docker builds the Python backend and Node frontend. The first build needs internet access. Use a GitHub account with read access to this private repository.
+
+```sh
+git clone https://github.com/mrtimdev/sv-ai-damage-inspector.git
+cd sv-ai-damage-inspector
+docker info --format '{{.ServerVersion}}'
+docker compose version
+docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+```
+
+If you already have a checkout, run the remaining commands from its root. Check that both containers appear in the same Docker context.
+
+| Dependency | Required container name for scripts | Address from the app |
+| --- | --- | --- |
+| MySQL | `mysql-container` | `mysql-container:3306` |
+| Redis | `Redis-On-Mac` | `redis://Redis-On-Mac:6379/0` |
+
+The launcher starts stopped dependencies, creates the external network `sv-damage-shared` if missing and connects both containers. It leaves their existing networks and volumes in place. Use internal ports even if MySQL is published on host port 3307. Inside a container, `localhost` points back to that container.
+
+The default Compose file publishes only the web gateway on `127.0.0.1:8087`. The API, workers and bot use the shared network. A local `docker-compose.override.yml` can change the binding and is excluded from Git.
+
+## 2. Choose your database setup
+
+Back up existing data before running migrations. Choose **one** path.
+
+### A. New application database and account
+
+If the containers exist, Redis accepts the default connection and the application account has never been created, go straight to [step 3](#3-start-and-verify). The launcher generates `.env` and prompts for provisioning when MySQL rejects the initial connection.
+
+### B. Existing installation, existing MySQL account or authenticated Redis
+
+For an existing installation, restore the original private `.env` before starting. Preserve `ENCRYPTION_MASTER_KEY` to decrypt saved bot and provider credentials. A fresh clone does not include the database, evidence volume or secrets. See [backup and restore](docs/operations.md#backups) when moving machines.
+
+For a **new** installation that needs custom credentials, generate the settings before launch. The following command needs only Python 3's standard library and skips an existing `.env`.
+
+```sh
+python3 scripts/configure.py
+```
+
+Without local Python, run the launcher in step 3 once, cancel at the provisioning prompt or stop after the Redis authentication error, then edit the generated `.env` and rerun it. Copying `.env.example` alone leaves the secret fields empty.
+
+Edit only the relevant fields in `.env`. Keep all generated secrets private.
+
+| Setting | Value |
+| --- | --- |
+| `MYSQL_HOST`, `MYSQL_PORT` | `mysql-container`, `3306` |
+| `MYSQL_DATABASE` | Keep `sv_ai_damage_inspector`. The backend and preflight require this exact schema. |
+| `MYSQL_USER`, `MYSQL_PASSWORD` | Dedicated application account and its actual password. The backend rejects `root`. Keep the generated password if provisioning a new account. |
+| `REDIS_URL` | Default `redis://Redis-On-Mac:6379/0`. For password authentication use `redis://:ENCODED_PASSWORD@Redis-On-Mac:6379/0`. For ACLs insert the encoded username before the password colon. |
+| `APP_PORT`, `APP_BASE_URL` | Defaults are `8087` and `http://localhost:8087`. Keep them in sync. The launcher checks port 8087 explicitly. |
+
+The MySQL account must accept connections from the Docker network. The provisioning script grants SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX and REFERENCES on the application schema. Ask the database owner to check those grants if using an existing account. Avoid flushing shared Redis data.
+
+## 3. Start and verify
+
+**macOS** — double-click `Start.command` in Finder or run it in Terminal.
 
 ```sh
 ./Start.command
 ```
 
-### First launch
-
-1. The launcher checks the two existing containers, starts them if stopped, attaches the shared network and builds the application images. The first build needs registry access. It preserves the existing .env file and generates private settings in Docker only when that file is absent.
-2. If this is a new installation and MySQL needs a dedicated account, review the prompt. Type CREATE only to provision the new schema and user. Enter the existing MySQL administrative password in Terminal. It is used once by the MySQL client in mysql-container. If the account already exists, cancel and supply the application credentials in .env instead.
-3. The temporary setup container runs the migrations and asks for the initial administrator email and password. Choose a password of at least 12 characters. Keep the encryption key from .env backed up privately.
-
-The application connects to mysql-container on internal port 3306 and Redis-On-Mac on 6379. The host MySQL port 3307 is not used. If Redis requires authentication, supply the URL-encoded credentials in REDIS_URL in .env before starting.
-
-### Later starts
-
-Use Start.command again for full verification. Once initial setup is complete and both external containers are running, you can also launch from the project directory with
+**Linux** — use an interactive terminal for the first run.
 
 ```sh
-docker compose up -d --build --wait
+./scripts/start.sh
+./scripts/verify.sh
 ```
 
-The setup service exits successfully after its checks. The API and workers depend on that successful exit. A stopped setup container with exit code 0 is normal. Open [localhost:8087](http://localhost:8087) or [API docs](http://localhost:8087/api/docs). Run `./scripts/verify.sh` for the full live checks. To stop the application, use `docker compose down`. The external containers and evidence volume remain intact.
+1. If prompted to create the schema and account, type `CREATE` **only for a new** `sv_damage_app` **account**. Enter the existing MySQL root password at the hidden prompt. The script uses it once inside `mysql-container`. It cannot reset an existing account. Cancel if you expected an existing login to work.
+2. Setup runs migrations. If there is no active admin, enter your administrator email and confirm a password of at least 12 characters. There is no default dashboard password.
+3. Wait for `Web, API, database, Redis and Celery checks passed.` Open [the dashboard](http://localhost:8087) and sign in with the admin credentials. The macOS launcher opens it automatically.
+
+Check the installation at any time with these commands.
+
+```sh
+docker compose ps -a
+curl -fsS http://localhost:8087/api/v1/ready
+./scripts/verify.sh
+```
+
+Expect `setup` to exit with code 0. The long-running services are `web`, `api`, `worker`, `notifications`, `exports`, `scheduler` and `bot`. The bot waits until enabled. The [API docs](http://localhost:8087/api/docs) are available through the same gateway.
+
+## 4. Configure a vision provider
+
+Sign in as admin and open **AI providers → + Add provider**. Configure at least one route before testing photo analysis. Without one, uploads are retained and failed inspections can be reanalyzed later.
+
+| Field | What to enter |
+| --- | --- |
+| Name | A unique label, such as `Fleet FAST` |
+| Adapter | **OpenAI** for OpenAI, **Compatible** for a gateway that implements OpenAI Chat Completions |
+| Model | Exact image-capable model ID supplied by your provider |
+| Full vision endpoint | For example, `https://api.openai.com/v1/chat/completions` or `https://vision.example.com/v1/chat/completions`. Include the full path. |
+| API key | Enter the key in the password field. Keep credentials out of URLs and Git. |
+| Priority and quality | Start with 10 and 50. Lower priorities run first under priority routing. |
+| Modes | Select only the modes this route should handle. Leave custom mapping as `{}` for Compatible. |
+| Enabled | Clear while testing. Save, select **Test vision**, then **Edit → Enabled → Save** after success. |
+
+**Test vision** sends a blank JPEG and displays elapsed milliseconds. It can incur charges. Set spending limits with your provider before accepting uploads. An in-app daily limit requires a nonzero estimated cost per image. Both fields use micro-USD (1,000,000 = USD 1).
+
+### Approve a gateway
+
+For a custom HTTPS host, append its hostname to `AI_ALLOWED_HOSTS` in `.env`. Keep the other hosts you use. Replace the example hostname throughout.
+
+```dotenv
+AI_ALLOWED_HOSTS=api.openai.com,generativelanguage.googleapis.com,api.anthropic.com,openrouter.ai,vision.example.com
+```
+
+For an HTTP-only gateway, **HTTP exposes the API key and photos in transit**. Prefer HTTPS. If your organization accepts this risk, the following optional exception permits one exact **Compatible** endpoint. Use the identical URL in the form, with no query string or trailing slash.
+
+```dotenv
+AI_HTTP_GATEWAY_ENDPOINT=http://gateway.example.com:3003/v1/chat/completions
+```
+
+Apply changes to `.env` before saving the provider. Clear the exception and repeat this command to revoke it.
+
+```sh
+docker compose up -d --wait
+```
+
+### Routing example for GPT-6.3
+
+If your gateway offers these model IDs, create two separately named **Compatible** routes using its full endpoint. Test each before enabling it.
+
+| Route | Model | Checked modes |
+| --- | --- | --- |
+| Fleet FAST | `codex/gpt-6.3-astra` | FAST only |
+| Fleet Detailed | `codex/gpt-6.3-astra-medium` | STANDARD and ADVANCED |
+
+Under **Routing and analysis settings**, select **Priority**, choose **FAST** as the default and **Save settings**. Authorize fallback only if photos may be sent to another enabled provider. On the exact configured gateway endpoint, the FAST Astra route requests priority processing and uses local Khmer advice for Khmer output. The gateway may ignore the request. Routing priority controls provider order and cannot guarantee a response within ten seconds.
+
+Other adapters include Gemini (model-specific `generateContent` endpoint), Ollama (`/api/generate`) and Custom (flat model, prompt and base64 image fields plus a dotted result path). Review [implementation status](docs/status.md) before using fleet photos.
+
+## 5. Connect the Telegram bot
+
+Polling works from a local Docker installation with outbound internet access. It needs no public inbound port. **Anyone who can reach the bot in a private chat can submit photos and consume storage and provider credits.** Keep the bot private during testing.
+
+1. Open [@BotFather](https://t.me/BotFather) in Telegram. Send `/newbot`, follow the prompts and copy the token privately.
+2. Keep `TELEGRAM_MODE=polling`. In **Telegram bot**, paste the token and select **Test connection**. This checks identity and webhook conflicts without saving the token or sending a chat message.
+3. Verify the username, choose **Save and enable** and wait for **Connected**. Use only one poller per token. Stop any competing bot process and resolve any existing webhook before switching to polling.
+4. Open a **private chat** with that username. Send each command separately, then upload a non-sensitive test photo.
+
+```text
+/start
+/language km
+/mode FAST
+```
+
+5. Expect a temporary confirmation followed by an annotated JPEG and a Khmer caption. The confirmation is removed after successful image delivery. In **Telegram bot → Recent uploads**, open the inspection reference. Check the submitter and compare the original and annotated views in **Inspections**.
+
+Use `/inspect` for guided capture, `/language en` for English, `/mode STANDARD` or `/mode ADVANCED` for more detail, and `/history` for recent reports. Group chats are ignored. **Telegram accounts** lets administrators search by numeric ID, name or username and open the sender's photo history. New Telegram senders receive no dashboard login.
+
+After the first save, the encrypted polling settings in MySQL override `TELEGRAM_ENABLED` and `TELEGRAM_BOT_TOKEN`. **Disable** retains the token. Revoke a compromised token in BotFather and save its replacement. Webhook mode is managed separately in `.env`. For mobile report links, set `TELEGRAM_PUBLIC_BASE_URL` to an approved HTTPS gateway reachable from the phone. A phone's localhost points to the phone.
+
+## Restart, update and stop
+
+Run these commands from the project root after first setup. Start both external containers first or use the launcher again. Back up the database, evidence volume and private settings before upgrades.
+
+```sh
+git pull --ff-only
+docker compose up -d --build --wait
+./scripts/verify.sh
+```
+
+To stop just the application, run `docker compose down`. The external containers and named evidence volume remain. **Avoid `docker compose down -v`** because it removes the evidence volume.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Missing container or connection timeout | Check `docker context show`, `docker ps -a` and `docker network inspect sv-damage-shared`. The scripts use literal container names. Rerun the launcher to reconnect the network. |
+| MySQL 1045, 1044 or 1049 / setup exit 42 | Check the application password, network grants and schema respectively. Restore matching settings for an existing database before retrying. |
+| Redis authentication failed | Verify URL encoding, username, password and database index in `REDIS_URL`. |
+| No initial administrator | Run `docker compose run --rm setup` interactively after network and credentials are ready, then rerun the launcher. |
+| Endpoint rejected | Check the exact hostname, scheme and full path. Verify the adapter and recreate services after editing `.env`. |
+| Photo queued or no Telegram reply | Check **Connected**, the bot username, private chat, matching enabled mode, **Test vision**, and `./scripts/verify.sh`. Inspect the bot, analysis and notification logs below. |
+
+```sh
+docker compose logs --tail=80 setup api bot worker notifications
+```
+
+Keep logs private and redact credentials and personal data before sharing. The macOS launcher also records progress in `startup.log`.
 
 ## Live dashboard
 
@@ -49,32 +209,12 @@ The same-origin WebSocket at `/api/admin/live` checks the current session and co
 ## Administrator guide
 
 - Add users in Users. The first admin has full access. Administrators manage non-admin users. Inspectors and drivers see their own inspections. Supervisors, technicians and viewers see records within their department. The empty department is a shared group. Set department names before granting access.
-- Create vehicles with unique identifiers in Vehicles. Inactivate obsolete records to preserve history. The initial 69-component catalog loads from backend/components.json.
-- Add an image-capable model under AI providers. Set the full inference endpoint, key, model name and modes. For OpenAI-style services use the chat completions endpoint. Gemini needs the model-specific generateContent endpoint. Ollama uses /api/generate. Custom HTTP accepts flat JSON field names for model, prompt and base64 image, plus a dotted result path. Custom keys use bearer authentication.
-- Only allowlisted hosts are accepted. For a trusted additional host, change AI_ALLOWED_HOSTS in .env and restart. Use HTTPS. Local HTTP is limited to explicitly approved host.docker.internal or ollama. No redirects are followed. For a dedicated HTTP gateway, AI_HTTP_GATEWAY_ENDPOINT optionally permits one exact URL ending in /v1/chat/completions with the Compatible adapter. HTTP transmits keys and images unencrypted. Clear the setting and recreate the containers to revoke the exception. Review every destination before enabling it. The vision test sends a blank JPEG and can incur a charge.
-- Routing settings control priority, measured speed, estimated cost or configured quality. Estimated cost is in millionths of a US dollar per image. The quality score is a configured preference. Three consecutive failures temporarily exclude a model for two minutes. Fallback to another provider requires explicit authorization. Configure spending limits with the provider before deployment.
-- The AI configuration can be empty. In this state photos are preserved and a failed inspection can be reanalyzed after configuration. Changes to environment variables require a restart.
-
-### Telegram bot
-
-1. Open **Telegram bot** as an admin. Create a dedicated bot with /newbot in @BotFather, paste its token, then use **Test connection**. This checks identity and webhook conflicts without saving credentials or sending chat messages.
-2. Check the username before choosing **Save and enable**. The polling service runs with Compose and waits while disabled. Changes apply automatically. Wait for **Connected** before sending photos. Only one polling instance may use the bot.
-3. Anyone can start a private chat or send a photo immediately. The bot recognizes senders by numeric Telegram ID. **Telegram accounts** shows the latest name and optional username, first and last contact times, and Telegram inspection count. Search by ID, name or username. Select an account to browse all its Telegram photos, newest first. Open a photo to see annotations and findings, use the arrow keys to browse that page, or choose Full report to open the inspection in another tab. Existing linked users retain their inspections. Profile details update on the next message. New senders have no dashboard credentials or access to registered fleet numbers. Group messages are ignored.
-4. Enable a vision model under **AI providers** before requesting analysis. Send /inspect or a photo with a caption and check **Recent uploads** for the latest 20 Telegram inspections. Open a reference to review the report.
-
-5. Results default to Khmer. Use /language en or /language km before uploading to choose the language for the next inspections. After analysis the bot replies to each unique photo with an annotated JPEG and a short caption. The bot removes its temporary confirmation after the first successful image reply for that upload. Failed cleanup is retried independently of delivery. Numbers match the colored severity labels. The caption prioritizes up to five findings with recommended next steps. Uncertain locations have no box. The original file stays unchanged. Review the complete results in the dashboard. Failed analyses receive a retry message.
-
-For the configured Compatible HTTP gateway, FAST requests use a compact list of visible parts, retain the damage and recommendation fields, and share one configured timeout across retries. STANDARD and ADVANCED keep the full analysis prompt.
-
-Public uploads can consume storage and billable provider requests. Configure spending limits and review provider data handling before sharing the bot.
-
-The encrypted database setting overrides TELEGRAM_ENABLED and TELEGRAM_BOT_TOKEN for polling after the first save. Disable stops polling and notifications while retaining the token. Revoke compromised tokens in BotFather. Webhook mode remains managed through environment variables. Set TELEGRAM_PUBLIC_BASE_URL to an approved HTTPS gateway for mobile report links. A phone cannot open the Mac's localhost address.
 
 ## Inspection and review
 
-Choose **New inspection**, select the vehicle or quick scan, add the purpose and mode, and upload still JPEG, PNG or WebP images. Limits are 12 photos, 12 MiB each, 60 MiB total and 32 megapixels per image. Telegram accepts photos, documents and short albums. Use /inspect for guided capture, /language km or /language en for prompts, and /mode FAST, /mode STANDARD or /mode ADVANCED, then send evidence. Use /history to check recent reports.
+Choose **New inspection**, add the purpose and mode, and upload still JPEG, PNG or WebP images. Limits are 12 photos, 12 MiB each, 60 MiB total and 32 megapixels per image. Telegram accepts photos, documents and short albums. Use /inspect for guided capture, /language km or /language en for prompts, and /mode FAST, /mode STANDARD or /mode ADVANCED, then send evidence. Use /history to check recent reports.
 
-The viewer shows the original, provisional observations, available boxes, visible component coverage and missing views. A blank location means human localization is needed. Confirm the vehicle and compare prior approved observations when available. Reanalysis replaces current findings. Submit for review. A supervisor starts review, corrects descriptions and boxes, verifies findings per photo and records the decision. Unprocessed evidence prevents approval. Approved inspections may proceed to repair assignment, technician work, verification and closure.
+The viewer shows the original, provisional observations, available boxes, visible component coverage and missing views. A blank location means human localization is needed. Check the vehicle identification and compare prior approved observations when available. Reanalysis replaces current findings. Submit for review. A supervisor starts review, corrects descriptions and boxes, verifies findings per photo and records the decision. Unprocessed evidence prevents approval. Approved inspections may proceed to repair assignment, technician work, verification and closure.
 
 Export CSV or XLSX from an authenticated report. Use Generate PDF and Download PDF for a worker-generated report, or Print for a browser copy. PDFs expire after one day. Temporary links grant read-only access to anyone holding the link until expiration or revocation. Revoke links from the report. Review observations against the source evidence. Photographs alone cannot establish structural safety.
 
@@ -85,7 +225,6 @@ Run `make test` from a Python environment with backend dependencies installed. R
 ## Additional controls
 
 - Open the account icon to change your password or revoke other sessions. Administrators can generate a one-time password reset link in Users. Verify identity and deliver it privately. The link expires after 15 minutes.
-- Vehicles includes fleet import and driver assignment history. Fleet reports summarize inspections, component observations, severity and repairs for a selected period and department.
 - The bell lists unread status changes. Audit log exports before and after reviewer corrections in JSON Lines format. Protect this file as private inspection data.
 - The API documentation describes the versioned routes under /api/v1. Web uploads accept an Idempotency-Key header for safe retries. Reusing a key with different evidence or inspection parameters returns HTTP 409.
 - Advanced analysis can make an additional billable request to evaluate safety-sensitive or unclear evidence. The first assessment is preserved. Compare disagreements manually.
