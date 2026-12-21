@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { ScanLine, LoaderCircle, ClipboardCheck, Wrench, Activity, ChartColumn, Users, Settings, ClipboardList, LogOut, Sun, Moon, Languages, Plus, ArrowUpRight, Search, ShieldCheck, ArrowLeft } from 'lucide-react';
+import { LoaderCircle, ClipboardCheck, Wrench, Activity, ChartColumn, Users, Settings, ClipboardList, LogOut, Sun, Moon, Languages, Plus, ArrowUpRight, Search, ShieldCheck, ArrowLeft } from 'lucide-react';
 import { api, fields, tokens, Row, date, label, busy } from './api';
 import {Account} from './operations';
 import Analytics from './analytics'
@@ -23,7 +23,7 @@ const tabs = {
   users:['Users','អ្នកប្រើប្រាស់',Users],
   'audit-log':['Audit log','កំណត់ហេតុ',ShieldCheck]
 } as const;
-const brand = <div className="brand"><ScanLine size={32} /><div>SV Trucking<small>Damage Inspector</small></div></div>;
+const brand = <div className="brand"><img src="/sv-truck.png" width="60" height="60" alt="" /><div>SV Trucking<small>Damage Inspector</small></div></div>;
 export default function Page() {
   const [route,setRoute] = useState(()=>readRoute('/', false,false));
   const {page:tab,id,telegram,create}=route;
@@ -167,9 +167,6 @@ export default function Page() {
     return ()=>window.removeEventListener('popstate',restore);
   },[user,admin,edit]);
   const title = create ? tr('New inspection','ការត្រួតពិនិត្យថ្មី') : telegram ? tr('Telegram uploads','រូបថត Telegram') : tabs[tab][km ? 1 : 0];
-  useEffect(()=>{
-    if(user)document.title=(detail?.ref || title)+' · SV Damage Inspector';
-  },[user,title,detail?.ref]);
   const count = (...states: string[]) => states.reduce((n, s) => n + (list.counts[s] || 0), 0);
   const alert = error && <div className="error" role="alert">{error}<button onClick={() => setError('')}>×</button></div>;
   const tools = <div className="row"><button type="button" onClick={() => {
@@ -179,7 +176,8 @@ export default function Page() {
       localStorage.theme = dark ? 'light' : 'dark';
       setDark(!dark);
     }}>{dark ? <Sun size={16} /> : <Moon size={16} />}</button></div>;
-  if (loading) return <main className="center">Loading…</main>;
+  const defaultTitle=<title>SV · Damage Inspector</title>;
+  if (loading) return <main className="center">{defaultTitle}Loading…</main>;
   if(reset)return <main className="center"><form className="panel login" onSubmit={e=>{
     e.preventDefault()
     const f=fields(e.currentTarget)
@@ -188,11 +186,11 @@ export default function Page() {
       await api('reset',{token:reset,password:f.password})
       location.replace('/')
     })
-  }}>{brand}<h1>Reset password</h1>{alert}
+  }}>{defaultTitle}{brand}<h1>Reset password</h1>{alert}
   <label>New password<input type="password" name="password" minLength={12} autoComplete="new-password" required/></label>
   <label>Confirm password<input type="password" name="confirm" minLength={12} autoComplete="new-password" required/></label>
   <button className="primary" disabled={working}>Set password</button><a href="/">Back to sign in</a></form></main>
-  if (shared) return <main className="shared">{brand}{alert}{detail && <Report item={detail} run={run} refresh={refresh} />}</main>;
+  if (shared) return <main className="shared">{defaultTitle}{brand}{alert}{detail && <Report item={detail} run={run} refresh={refresh} />}</main>;
   if (!user) return <main className="center" data-dark={dark}><form className="panel login" onSubmit={e => {
       e.preventDefault();
       const values = fields(e.currentTarget);
@@ -200,7 +198,7 @@ export default function Page() {
         await api('login', values);
         await init();
       });
-    }}>{brand}<h1>{tr('Sign in', 'ចូលប្រើ')}</h1>{alert}<label>{tr('Email', 'អ៊ីមែល')}<input name="email" autoComplete="username" type="email" required /></label><label>{tr('Password', 'ពាក្យសម្ងាត់')}<input name="password" autoComplete="current-password" type="password" required /></label><button disabled={working} className="primary">{tr('Sign in', 'ចូលប្រើ')} →</button><footer>{tools}</footer></form></main>;
+    }}>{defaultTitle}{brand}<h1>{tr('Sign in', 'ចូលប្រើ')}</h1>{alert}<label>{tr('Email', 'អ៊ីមែល')}<input name="email" autoComplete="username" type="email" required /></label><label>{tr('Password', 'ពាក្យសម្ងាត់')}<input name="password" autoComplete="current-password" type="password" required /></label><button disabled={working} className="primary">{tr('Sign in', 'ចូលប្រើ')} →</button><footer>{tools}</footer></form></main>;
   return <div className="shell" data-dark={dark}>
  <aside>{brand}<nav aria-label={tr('Main navigation','ម៉ឺនុយ')}>
  {pages.map(key=>{
@@ -218,7 +216,7 @@ export default function Page() {
           await api('logout', {});
           location.replace('/');
         })}><LogOut size={16} />{tr('Sign out', 'ចាកចេញ')}</button></div></aside>
- <main><header><span>{tr('Workspace','កន្លែងធ្វើការ')}　/　<strong>{title}</strong></span><Account km={km} adminId={admin?user.id:undefined} revision={admin?liveAdmin.revision:undefined} run={run} open={open}/>{tools}</header>{alert}
+ <main><header><span>{tr('Workspace','កន្លែងធ្វើការ')}　/　<strong>{title}</strong></span><Account pageTitle={detail?.ref || title} km={km} adminId={admin?user.id:undefined} revision={admin?liveAdmin.revision:undefined} run={run} open={open}/>{tools}</header>{alert}
  {(id>0 || create) && <button className="back" onClick={() => open(0)}><ArrowLeft size={16} /> {tr('All inspections', 'ការត្រួតពិនិត្យទាំងអស់')}</button>}
  {!id && <div className="spread pageTitle"><h1>{title}</h1>{tab==='inspections' && !create && edit && <button className="primary" onClick={() => navigate('/inspections/new')}><Plus size={17} />{tr('New inspection', 'ការត្រួតពិនិត្យថ្មី')}</button>}</div>}
  {(adding||create) && <form onChange={e=>delete e.currentTarget.dataset.request} className="panel grid" onSubmit={e => {

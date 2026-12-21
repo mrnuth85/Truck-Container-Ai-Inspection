@@ -2,14 +2,16 @@ import {useEffect,useRef,useState} from 'react'
 import {api,date,fields,Row,Run,busy} from './api'
 import {AlertControls,newAlerts,useAlertSound} from './admin-alerts'
 import {NotificationCenter,NoticeContent} from './notification-center'
+import {UnreadTab} from './unread-tab'
 import {Bell,UserRound} from 'lucide-react'
 
-export function Account({run,open,revision,adminId,km=false}:{km?:boolean,adminId?:number,revision?:number,run:Run,open:(id:number)=>void}){
+export function Account({run,open,revision,adminId,pageTitle,km=false}:{pageTitle:string,km?:boolean,adminId?:number,revision?:number,run:Run,open:(id:number)=>void}){
  const audio=useAlertSound(adminId)
  const [view,setView]=useState('')
  const [sessions,setSessions]=useState<Row[]>([])
  const [notices,setNotices]=useState<Row[]>([])
  const [unread,setUnread]=useState(0)
+ const [arrival,setArrival]=useState(0)
  const [changes,setChanges]=useState(0)
  const [saving,setSaving]=useState(false)
  const [noticeError,setNoticeError]=useState('')
@@ -36,6 +38,7 @@ export function Account({run,open,revision,adminId,km=false}:{km?:boolean,adminI
    const rows:Row[]=data.items
    if(!live)return
    const previous=latest.current
+   if(previous!==null && rows[0]?.id>previous)setArrival(rows[0].id)
    const next=rows.find(n=>n.message.startsWith('Admin · ') && previous!==null && n.id>previous)
    if(next)setToast(next)
    if(adminId)for(const n of newAlerts(rows,previous).reverse())audio.notify(n)
@@ -75,13 +78,15 @@ export function Account({run,open,revision,adminId,km=false}:{km?:boolean,adminI
  }
  function read(n:Row,show=true){void mark(n,show)}
  return <div className="row accountTools" ref={tools}>
+  <UnreadTab key={unread+":"+notices[0]?.id} pageTitle={pageTitle} unread={unread} rows={notices}/>
   {toast && view!=='alerts' && <div role="status" className="submissionToast">
     <button onClick={()=>read(toast)}><NoticeContent notice={toast} km={km}/></button>
     <button aria-label="Dismiss alert" onClick={()=>setToast(undefined)}>×</button>
   </div>}
-  <button ref={bell} className="noticeBell" aria-label={km?'ការជូនដំណឹង':'Notifications'} aria-expanded={view==='alerts'}
+  <button ref={bell} className="noticeBell" aria-label={(km?'ការជូនដំណឹង':'Notifications')+(unread?' · '+unread+(km?' មិនទាន់អាន':' unread'):'')} aria-expanded={view==='alerts'}
     onClick={()=>{setToast(undefined);setView(view==='alerts'?'':'alerts')}}>
-    <Bell size={17}/>{unread>0 && <b>{unread>99?'99+':unread}</b>}
+    <Bell key={'bell'+arrival} className={arrival?'noticeRing':''} size={18}/>
+    {unread>0 && <b key={arrival} className={arrival?'noticePop':''} aria-hidden="true">{unread>99?'99+':unread}</b>}
   </button>
   <button aria-label="Session settings" onClick={()=>{setView(view==='account'?'':'account');run(load)}}><UserRound size={16}/></button>
   {view==='alerts' && <NotificationCenter rows={notices} km={km} unread={unread}

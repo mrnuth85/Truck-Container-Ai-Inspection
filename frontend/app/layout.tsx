@@ -1,8 +1,8 @@
 import './style.css';
 import type { ReactNode } from 'react';
 export const metadata = {
-  manifest: "/manifest.webmanifest",
-  title: 'SV · Damage Inspector'
+  icons: { icon: '/favicon.ico' },
+  manifest: "/manifest.webmanifest"
 };
 export default function Layout({
   children
