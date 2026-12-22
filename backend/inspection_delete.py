@@ -10,11 +10,12 @@ from db import (
     Repair, RepairImage, Revision, Share, Submission, TelegramConfirmation,
     TelegramReply, TelegramTiming, VisionWait, User, TrashSettings, audit, now, storage,
 )
-from workflow import require
+from workflow import ADMINS, require
 
 
 DAY = 86400
 RETENTION = 30 * DAY
+TRASH_NOTICE = "Trash · "
 
 
 class RetentionSetting(BaseModel):
@@ -39,10 +40,12 @@ class Selection(BaseModel):
     )
 
 
-def trash_page(db, page):
+def trash_page(db, page, inspection=None):
     query = (db.query(Inspection, User).execution_options(include_trash=True)
              .join(User, Inspection.owner == User.id)
              .filter(Inspection.deleted_at.isnot(None)))
+    if inspection is not None:
+        query = query.filter(Inspection.id == inspection)
     total = query.count()
     rows = query.order_by(Inspection.deleted_at.desc(), Inspection.id.desc()).offset((page - 1) * 20).limit(20).all()
     admins = dict(db.query(User.id, User.email).filter(User.id.in_([i.deleted_by for i, _ in rows])).all())
@@ -73,6 +76,10 @@ def change_selection(db, user, selection, action):
     require(not any(j.status == "processing" for j in exports),
             "A PDF is being generated. Wait for it to finish and try again.", 409)
     if action == "restore":
+        # A later trip to Trash starts a new retention window.
+        db.query(Notice).filter(Notice.inspection.in_(ids), Notice.message.startswith(TRASH_NOTICE)).delete(
+            synchronize_session=False
+        )
         for item in items:
             item.deleted_at = item.deleted_by = None
             audit(db, user, "Restored inspection", item, item.ref())
@@ -90,6 +97,33 @@ def change_selection(db, user, selection, action):
         return {"trashed": len(items)}
 
     return _purge(db, items, exports, user)
+
+
+def remind_expiring(db):
+    # Serialize scheduler runs and setting changes. Lock the inspection rows
+    # so a concurrent restore cannot leave a stale reminder behind.
+    setting = db.get(TrashSettings, 1, with_for_update=True)
+    if not setting or not setting.enabled:
+        return 0
+    cutoff = now() - RETENTION
+    items = (db.query(Inspection).execution_options(include_trash=True)
+             .filter(Inspection.deleted_at > cutoff, Inspection.deleted_at <= cutoff + 3 * DAY)
+             .order_by(Inspection.id).with_for_update().all())
+    if not items:
+        return 0
+    admins = [uid for uid, in db.query(User.id).filter(User.active.is_(True), User.role.in_(ADMINS))]
+    # Read notices stay in history and count towards deduplication.
+    sent = set(db.query(Notice.inspection, Notice.owner).filter(
+        Notice.inspection.in_([item.id for item in items]), Notice.message.startswith(TRASH_NOTICE)
+    ).all())
+    added = 0
+    for item in items:
+        message = f"{TRASH_NOTICE}{item.ref()} · {item.deleted_at + RETENTION}"
+        for owner in admins:
+            if (item.id, owner) not in sent:
+                db.add(Notice(owner=owner, inspection=item.id, message=message))
+                added += 1
+    return added
 
 
 def purge_expired(db):

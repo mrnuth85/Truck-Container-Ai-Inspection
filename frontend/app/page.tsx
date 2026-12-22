@@ -465,6 +465,7 @@ export default function Page() {
           </span>
           <Account
             pageTitle={detail?.ref || title}
+            openTrash={inspection => navigate('/trash/' + inspection)}
             km={km}
             adminId={admin ? user.id : undefined}
             revision={admin ? liveAdmin.revision : undefined}
@@ -557,7 +558,7 @@ export default function Page() {
         ) : tab === 'fleet-reports' ? (
           <Analytics run={run} />
         ) : tab === 'trash' && admin ? (
-          <Trash km={km} />
+          <Trash key={route.trashId} km={km} inspection={route.trashId} showAll={() => navigate('/trash')} />
         ) : tab !== 'inspections' ? (
           <Admin key={tab} tab={tab as AdminPage} rows={data} run={run} refresh={refresh} user={user} />
         ) : id ? (

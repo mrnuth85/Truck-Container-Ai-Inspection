@@ -3088,3 +3088,54 @@ def test_trash_retention(client, monkeypatch):
     with Session() as db:
         assert db.query(Event).filter_by(action="Expired after 30 days in Trash", actor=None).count() == 1
         assert db.query(Event).filter_by(action="Enabled 30-day Trash cleanup", actor=1).count() == 2
+
+
+def test_three_day_trash_reminders(client, monkeypatch):
+    import inspection_delete
+    import jobs
+    from db import Notice, now
+
+    stamp = now()
+    monkeypatch.setattr(inspection_delete, "now", lambda: stamp)
+    trash = "/api/admin/trash"
+    config = trash + "/retention"
+    history = "/api/notices/history"
+    a, b = upload(client), upload(client)
+    with Session.begin() as db:
+        for name, role in (("second", "administrator"), ("inactive", "admin"), ("viewer", "viewer")):
+            db.add(User(email=name+"@example.org", password=db.get(User, 1).password,
+                        role=role, active=name != "inactive"))
+    assert client.post("/api/inspections/delete-selected", json={"ids": [a,b]}).is_success
+    assert client.put(config, json={"enabled": True}).is_success
+    stamp += 27 * 86400 - 1
+    jobs.cleanup_trash()
+    assert not client.get("/api/notices").json()
+    stamp += 1
+    jobs.cleanup_trash()
+    notices = client.get(history+"?group=updates").json()
+    assert notices["unread"] == 2
+    assert {n["inspection"] for n in notices["items"]} == {a,b}
+    for n in notices["items"]:
+        assert n["message"].startswith("Trash · INS/")
+        assert n["message"].endswith(str(stamp + 3 * 86400))
+    assert not client.get(history+"?group=uploads").json()["items"]
+    assert [r["id"] for r in client.get(trash+f"?inspection={a}").json()["items"]] == [a]
+    assert len(sign("second").get("/api/notices").json()) == 2
+    assert not sign("viewer").get("/api/notices").json()
+    assert client.post("/api/notices/read-all?through="+str(notices["items"][0]["id"])).json()["marked"] == 2
+    jobs.cleanup_trash()
+    assert not client.get("/api/notices").json()
+    with Session() as db:
+        assert db.query(Notice).filter(Notice.message.startswith("Trash · ")).count() == 4
+    assert client.put(config, json={"enabled":False}).is_success
+    assert not client.get(history).json()["items"]
+    assert client.put(config, json={"enabled":True}).is_success
+    jobs.cleanup_trash()
+    assert not client.get("/api/notices").json()
+    assert client.post(trash+"/restore", json={"ids":[a]}).is_success
+    assert client.post(trash+"/purge", json={"ids":[b]}).is_success
+    assert not client.get(history+"?q=Trash").json()["items"]
+    assert client.post("/api/inspections/delete-selected", json={"ids":[a]}).is_success
+    stamp += 28 * 86400
+    jobs.cleanup_trash()
+    assert len(client.get("/api/notices").json()) == 1

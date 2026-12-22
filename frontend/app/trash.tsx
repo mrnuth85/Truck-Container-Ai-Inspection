@@ -35,8 +35,8 @@ function Retention({ km, enabled, refresh }: { km: boolean; enabled: boolean; re
     <div>
       <strong>{title}</strong>
       <p>{enabled
-        ? t('The countdown starts when an inspection enters Trash. Restore it before the deadline to keep it.',
-          'ការរាប់ថយក្រោយចាប់ផ្ដើមនៅពេលផ្លាស់ទីទៅធុងសំរាម។ សូមស្ដារឡើងវិញមុនពេលកំណត់ ដើម្បីរក្សាទុក។')
+        ? t('The countdown starts when an inspection enters Trash. Admins get a reminder in Notifications with 3 days left.',
+          'ការរាប់ថយក្រោយចាប់ផ្ដើមនៅពេលផ្លាស់ទីទៅធុងសំរាម។ អ្នកគ្រប់គ្រងនឹងទទួលការជូនដំណឹងនៅពេលនៅសល់ ៣ ថ្ងៃ។')
         : t('Inspections stay in Trash until an admin restores or permanently deletes them.',
           'ការត្រួតពិនិត្យនៅទីនេះរហូតដល់អ្នកគ្រប់គ្រងស្ដារឡើងវិញ ឬលុបជាអចិន្ត្រៃយ៍។')}</p>
       {error && <p role="alert">{error}</p>}
@@ -65,7 +65,7 @@ function Retention({ km, enabled, refresh }: { km: boolean; enabled: boolean; re
   </div>;
 }
 
-export default function Trash({ km }: { km: boolean }) {
+export default function Trash({ km, inspection, showAll }: { km: boolean; inspection: number; showAll: () => void }) {
   const [page, setPage] = useState(1);
   const [revision, setRevision] = useState(0);
   const [data, setData] = useState<Results>();
@@ -78,7 +78,7 @@ export default function Trash({ km }: { km: boolean }) {
   useEffect(() => {
     let current = true;
     setError('');
-    api('admin/trash?page=' + page).then(result => {
+    api('admin/trash?page=' + page + (inspection ? '&inspection=' + inspection : '')).then(result => {
       if (!current) return;
       const last = Math.max(1, Math.ceil(result.total / 20));
       if (page > last) setPage(last);
@@ -90,14 +90,15 @@ export default function Trash({ km }: { km: boolean }) {
       }
     });
     return () => { current = false; };
-  }, [page, revision]);
+  }, [page, revision, inspection]);
   if (error) return <Card className="panel"><p role="alert">{error}</p>
     <Button onClick={refresh}>{km ? 'ព្យាយាមម្ដងទៀត' : 'Retry'}</Button></Card>;
-  return <TrashList km={km} data={data} page={page} refresh={refresh}
+  return <TrashList showAll={inspection ? showAll : undefined} km={km} data={data} page={page} refresh={refresh}
     go={n => { setData(undefined); setPage(n); }} />;
 }
 
-export function TrashList({ km, data, page, refresh, go }: {
+export function TrashList({ km, data, page, refresh, go, showAll }: {
+  showAll?: () => void;
   km: boolean; data?: Results; page: number; refresh: () => void; go: (page: number) => void;
 }) {
   const t = (en: string, kh: string) => km ? kh : en;
@@ -110,11 +111,12 @@ export function TrashList({ km, data, page, refresh, go }: {
         <h2>{t('Deleted inspections', 'ការត្រួតពិនិត្យដែលបានលុប')} {data && <span>({data.total})</span>}</h2>
 
       </div>
+      {showAll && <Button variant="outline" onClick={showAll}>{t('Show all Trash', 'មើលធុងសំរាមទាំងអស់')}</Button>}
     </div>
-    {data && <Retention key={String(data.auto_delete)} enabled={data.auto_delete} km={km} refresh={refresh} />}
+    {data && !showAll && <Retention key={String(data.auto_delete)} enabled={data.auto_delete} km={km} refresh={refresh} />}
     {selection.toolbar}
     {!data ? <p className="empty">{t('Loading…', 'កំពុងផ្ទុក…')}</p>
-      : !data.items.length ? <p className="empty">{t('Trash is empty', 'ធុងសំរាមទទេ')}</p>
+      : !data.items.length ? <p className="empty">{showAll ? t('This inspection is no longer in Trash.', 'ការត្រួតពិនិត្យនេះលែងមានក្នុងធុងសំរាមហើយ។') : t('Trash is empty', 'ធុងសំរាមទទេ')}</p>
       : data.items.map(row => <div key={row.id} className="trashRow" data-expiry={data.auto_delete} data-selected={selection.selected(row)}>
           {selection.checkbox(row)}
           <div><strong>{row.ref}</strong><small>{row.purpose || label(row.status)}</small></div>

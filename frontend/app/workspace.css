@@ -1274,3 +1274,6 @@ button.restoreSelection[data-slot='alert-dialog-action'] { background: #00776b; 
   .trashPolicy { flex-wrap: wrap; gap: 10px; }
   .trashPolicy > div { flex: 1 1 155px; }
 }
+.noticeIcon.trash { background: #fff1da; color: #a14b08; }
+.trashIntro { flex-wrap: wrap; }
+.trashIntro button { margin-left: auto; }

@@ -270,7 +270,7 @@ Admins can select rows in **Recent submissions** or **Inspections** and choose *
 
 Open **Administration → Trash** to select records, review their references and confirm **Restore** or **Delete permanently**. Automatic deletion is off by default. Restoring brings back photos and findings and may resume queued work. Issue new sharing links after restoring. Old links stay revoked.
 
-Admins can enable **Auto-delete after 30 days** on the Trash page. The deadline is 30 full days from when the inspection entered Trash, including existing records. The page shows remaining days rounded up and the deadline in Phnom Penh time. A worker checks every five minutes, processing up to 50 records per run. Restore a record before its deadline to keep it. Moving it back to Trash starts a fresh countdown. Disabling auto-delete pauses cleanup without changing the original dates.
+Admins can enable **Auto-delete after 30 days** on the Trash page. The deadline is 30 full days from when the inspection entered Trash, including existing records. The page shows remaining days rounded up and the deadline in Phnom Penh time. A worker checks every five minutes, processing up to 50 records per run. During the last 72 hours, each active admin receives one reminder per inspection in **Notifications → Updates**. Open the reminder to review that inspection in Trash. Restore a record before its deadline to keep it. Moving it back to Trash starts a fresh countdown. Disabling auto-delete pauses cleanup without changing the original dates.
 
 Permanent deletion removes the records and associated files. Audit history and messages already delivered to Telegram remain. Inspections permanently deleted before Trash was added cannot be restored here.
 

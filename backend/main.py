@@ -1,5 +1,5 @@
 import driver_advice
-from inspection_delete import RetentionSetting, Selection, change_selection, set_retention, trash_page
+from inspection_delete import TRASH_NOTICE, RetentionSetting, Selection, change_selection, set_retention, trash_page
 from model_catalog import CatalogRequest, ModelTest, catalog_key, load_models
 from vision import cooldown, GatewayThrottle, retry_after
 import sign_in
@@ -18,7 +18,7 @@ from db import Revision
 from db import Assignment, RepairImage, Notice, Export
 from workflow import validate
 from routing import settings, Settings, UploadLimit
-from db import Policy
+from db import Policy, TrashSettings
 import io
 import csv
 import json
@@ -415,8 +415,8 @@ def remove_inspections(data: Selection, user=ADMIN, db=DB):
 
 
 @app.get("/api/admin/trash")
-def list_trash(page: int = Query(1, ge=1), user=ADMIN, db=DB):
-    return trash_page(db, page)
+def list_trash(page: int = Query(1, ge=1), inspection: int | None = Query(None, gt=0), user=ADMIN, db=DB):
+    return trash_page(db, page, inspection)
 
 
 @app.put("/api/admin/trash/retention")
@@ -1059,10 +1059,15 @@ def admin_monitor(user=ADMIN, db=DB):
 
 def visible_notices(db, user):
     active_ids = db.query(Inspection.id).filter(Inspection.deleted_at.is_(None))
-    query = db.query(Notice).filter_by(owner=user.id).filter(Notice.inspection.in_(active_ids))
+    query = db.query(Notice).filter_by(owner=user.id)
+    reminder = Notice.message.startswith(TRASH_NOTICE)
+    active = Notice.inspection.in_(active_ids)
     if user.role not in ADMINS:
-        query = query.filter(~Notice.message.startswith("Admin · "))
-    return query
+        return query.filter(active, ~reminder, ~Notice.message.startswith("Admin · "))
+    setting = db.get(TrashSettings, 1)
+    if setting and setting.enabled:
+        return query.filter((active & ~reminder) | (~active & reminder))
+    return query.filter(active, ~reminder)
 
 
 @app.get("/api/notices")

@@ -41,10 +41,13 @@ app.conf.update(
 
 @app.task
 def cleanup_trash():
-    from inspection_delete import purge_expired
+    from inspection_delete import purge_expired, remind_expiring
 
     with Session() as db:
-        return purge_expired(db)
+        deleted = purge_expired(db)
+    with Session.begin() as db:
+        remind_expiring(db)
+    return deleted
 
 
 @app.task
