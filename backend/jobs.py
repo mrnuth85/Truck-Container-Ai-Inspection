@@ -7,8 +7,9 @@ from telegram_results import (
     deliver,
     delete_confirmation,
     warm_connection,
+    show_retry_time,
 )
-from db import TelegramConfirmation, TelegramTiming
+from db import TelegramConfirmation, TelegramTiming, VisionWait
 from celery import Celery
 from db import Session, Inspection, Photo, User, now, uid, env, audit
 import quick_view
@@ -57,6 +58,50 @@ def group_send(pid):
     telegram_group.deliver(pid)
 
 
+def queued_inspections(db):
+    """Dispatch at most one deferred inspection per route per scheduler tick."""
+    from routing import route, settings
+    from vision import route_key
+
+    selected, resumed, active = [], set(), {}
+    stamp = now()
+    policy = settings(db)
+    for item in (db.query(Inspection)
+                 .filter(Inspection.status == "AI_QUEUED", Inspection.changed < stamp - 30)
+                 .order_by(Inspection.id)):
+        waits = db.query(VisionWait).join(Photo).filter(Photo.inspection == item.id).all()
+        if waits:
+            if item.mode not in active:
+                active[item.mode] = {route_key(p) for p in route(db, item.mode, policy)}
+            keys = active[item.mode]
+            if all(w.route in keys and w.due > stamp for w in waits):
+                continue
+            if resumed.intersection(keys):
+                continue
+            resumed.update(keys)
+        selected.append((item.id, item.run))
+        if len(selected) >= 100:
+            break
+    return selected
+
+
+def update_wait_receipt(db, item):
+    receipt = db.get(TelegramConfirmation, item.id)
+    if not receipt or receipt.delivered or item.source != "telegram":
+        return False
+    wait = (db.query(VisionWait).join(Photo).filter(Photo.inspection == item.id)
+            .order_by(VisionWait.due).first())
+    user = db.get(User, item.owner)
+    if not wait or wait.due <= now() or not user.active or user.telegram != str(receipt.chat_id):
+        return False
+    enabled, token, _, _ = configuration(db)
+    if not enabled or not token:
+        return False
+    updated = show_retry_time(token, receipt, item.ref(), wait.due)
+    print(f"telegram_wait inspection={item.id} message={receipt.message_id} updated={updated}", flush=True)
+    return updated
+
+
 @app.task
 def recover():
     with Session() as db:
@@ -77,12 +122,7 @@ def recover():
             item.status = "AI_QUEUED"
             item.changed = now()
             audit(db, None, "AI_QUEUED", item, "Recovered expired worker lease")
-        pending = [
-            (i.id, i.run)
-            for i in db.query(Inspection)
-            .filter(Inspection.status == "AI_QUEUED", Inspection.changed < now() - 30)
-            .limit(100)
-        ]
+        pending = queued_inspections(db)
         notifications = [
             (i.id, i.run)
             for i in db.query(Inspection)
@@ -153,6 +193,9 @@ def notify(id, run):
     while True:
         with Session.begin() as db:
             item = locked(db, id, run)
+            if item and item.status == "AI_QUEUED":
+                update_wait_receipt(db, item)
+                return
             if (
                 not item
                 or item.source != "telegram"

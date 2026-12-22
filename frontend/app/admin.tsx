@@ -12,6 +12,7 @@ import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from '.
 import { endpoints, type AdminPage } from './routes';
 import { Performance } from './operations';
 import Settings from './settings';
+import ModelPicker from './model-picker';
 import { useState } from 'react';
 import { api, fields, date, label, Row, Run } from './api';
 const roles = ['admin', 'administrator', 'supervisor', 'inspector', 'driver', 'technician', 'viewer'];
@@ -29,6 +30,7 @@ export default function Admin({
   run: Run;
   refresh: () => void;
 }) {
+  const [keyRevision, setKeyRevision] = useState(0);
   const [reset, setReset] = useState('');
   const [edit, setEdit] = useState<Row | null>(null),
     [message, setMessage] = useState(''),
@@ -59,7 +61,8 @@ export default function Admin({
     return (
       <Label>
         {label(name)}
-        <NativeSelect name={name} defaultValue={edit?.[name]}>
+        <NativeSelect name={name} defaultValue={edit?.[name]}
+          onChange={name === 'adapter' ? (e) => setEdit({ ...edit, adapter: e.target.value }) : undefined}>
           {values.map((v) => (
             <NativeSelectOption key={v}>{v}</NativeSelectOption>
           ))}
@@ -184,7 +187,6 @@ export default function Admin({
               <>
                 {input('name')}
                 {select('adapter', adapters)}
-                {input('model')}
                 {input('priority', 'number')}
                 {input('quality', 'number')}
                 <Label>
@@ -223,9 +225,11 @@ export default function Admin({
                 )}
                 <Label>
                   API key {edit.has_key && '· leave blank to retain'}
-                  <Input name="key" type="password" autoComplete="new-password" />
+                  <Input name="key" onChange={() => setKeyRevision((n) => n + 1)} type="password" autoComplete="new-password" />
                 </Label>
                 {checkbox('enabled')}
+                <ModelPicker key={JSON.stringify([edit.endpoint, edit.adapter, keyRevision])}
+                  id={edit.id} model={edit.model || ''} choose={(model) => setEdit({ ...edit, model })} />
                 <div className="row wide">
                   {['FAST', 'STANDARD', 'ADVANCED'].map((m) => (
                     <Label key={m} className="row">
@@ -239,8 +243,7 @@ export default function Admin({
                   <Input name="mapping" defaultValue={JSON.stringify(edit.mapping || {})} />
                 </Label>
                 <small className="wide">
-                  Use an image-capable model. Lower priorities run first. Connection tests send a blank image
-                  and may incur provider charges.
+                  Use an image-capable model. Lower priorities run first. Save to apply changes.
                 </small>
               </>
             ) : (

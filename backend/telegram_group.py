@@ -3,6 +3,7 @@
 import quick_view
 import json
 import logging
+import re
 import time
 
 import httpx
@@ -148,22 +149,52 @@ def pending(db):
             GroupDelivery.flagged.is_(None),
             Inspection.status.in_(RESULT_STATUSES),
             Photo.error.is_(None),
-            func.upper(func.json_type(Photo.result)) == "OBJECT",
+            Photo.result["telegram_screen"].as_string() == "allow",
         )
         .order_by(GroupDelivery.due)
         .limit(100)
     ]
 
 
+def public_handle(user):
+    username = (user.telegram_username or "").removeprefix("@")
+    return "@" + username if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", username) else None
+
+
 def sender_name(user):
     name = " ".join((user.telegram_name or "").split())
     if not name:
-        return f"@{user.telegram_username}" if user.telegram_username else "Telegram"
+        return public_handle(user) or "Telegram"
     return name if len(name) <= 100 else name[:99] + "…"
 
 
+def group_fields(item, photo, user, viewer):
+    from telegram_results import caption
+
+    sender = sender_name(user)
+    text = caption(photo, item.ref(), sender=sender, submitted_at=item.created)
+    reference = text.splitlines()[0]
+    # A single code entity prevents Telegram from linking the hashtag or numeric suffix.
+    entities = [{"type": "code", "offset": 0, "length": len(reference.encode("utf-16-le")) // 2}]
+    if handle := public_handle(user):
+        # Telegram measures offsets in UTF-16 code units, including the avatar emoji.
+        line = text.split("\n", 2)[1]
+        prefix = reference + "\n" + line.removesuffix(sender)
+        entities.append({
+            "type": "text_link",
+            "offset": len(prefix.encode("utf-16-le")) // 2,
+            "length": len(sender.encode("utf-16-le")) // 2,
+            "url": "https://t.me/" + handle[1:],
+        })
+    fields = dict(caption=text, caption_entities=json.dumps(entities))
+    if viewer:
+        fields["reply_markup"] = json.dumps(viewer, ensure_ascii=False)
+    return fields
+
+
 def deliver(pid, *, recover_skipped=False):
-    from telegram_results import annotated, caption, telegram_client
+    from telegram_results import annotated, telegram_client
+    from telegram_screening import approved
 
     with Session.begin() as db:
         row = db.query(GroupDelivery).filter_by(photo=pid).with_for_update().first()
@@ -179,7 +210,7 @@ def deliver(pid, *, recover_skipped=False):
         photo = db.get(Photo, pid)
         item = db.get(Inspection, photo.inspection)
         # Also guard redelivered tasks and the periodic recovery worker.
-        if item.status not in RESULT_STATUSES or photo.error or not photo.result:
+        if item.status not in RESULT_STATUSES or not approved(photo):
             return
         user = db.get(User, item.owner)
         enabled, token, _, _ = configuration(db)
@@ -202,17 +233,13 @@ def deliver(pid, *, recover_skipped=False):
             row.error = None
             return
         method = "sendPhoto"
-        data = dict(
-            chat_id=cfg.chat,
-            caption=caption(photo, item.ref(), sender=sender_name(user), submitted_at=item.created),
-        )
-        if markup := quick_view.button(db, item, photo):
-            data["reply_markup"] = json.dumps(markup, ensure_ascii=False)
-        elif env.get("TELEGRAM_QUICK_VIEW_URL") == "quick-tunnel" and row.attempts < 5:
+        viewer = quick_view.button(db, item, photo)
+        if not viewer and env.get("TELEGRAM_QUICK_VIEW_URL") == "quick-tunnel" and row.attempts < 5:
             row.attempts += 1
             row.error = "Quick View tunnel unavailable"
             row.due = now() + 15
             return
+        data = dict(chat_id=cfg.chat, **group_fields(item, photo, user, viewer))
         delay = 0
         code = 0
         try:
@@ -231,14 +258,17 @@ def deliver(pid, *, recover_skipped=False):
                 message = body["result"]
                 mid = message["message_id"]
                 # Verify Telegram's returned message without logging names or bearer URLs.
-                markup = json.loads(data.get("reply_markup", "{}"))
                 delivered = message.get("reply_markup") or {}
+                rows = delivered.get("inline_keyboard") or []
+                expected_entities = json.loads(data["caption_entities"])
                 print(
                     f"group_receipt inspection={item.id} message={mid} "
                     f"destination={message.get('chat', {}).get('id') == cfg.chat} "
                     f"photo={bool(message.get('photo'))} "
                     f"caption_match={message.get('caption') == data['caption']} "
-                    f"quick_view={bool(markup) and delivered.get('inline_keyboard') == markup.get('inline_keyboard')} "
+                    f"quick_view={bool(viewer) and rows == viewer['inline_keyboard']} "
+                    f"sender_link={len(expected_entities) > 1 and expected_entities[1] in (message.get('caption_entities') or [])} "
+                    f"reference_code={expected_entities[0] in (message.get('caption_entities') or [])} "
                     f"standalone={'forward_origin' not in message and 'reply_to_message' not in message}",
                     flush=True,
                 )

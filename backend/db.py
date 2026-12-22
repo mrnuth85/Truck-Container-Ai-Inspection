@@ -435,3 +435,11 @@ class GroupDelivery(Base):
     attempts = Column(Integer, nullable=False, default=0)
     due = Column(BigInteger, index=True, default=now)
     error = Column(String(80))
+
+
+class VisionWait(Base):
+    __tablename__ = "vision_wait"
+    photo = Column(ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True)
+    route = Column(String(64), nullable=False)
+    due = Column(BigInteger, nullable=False)
+    used = Column(Integer, nullable=False)

@@ -323,6 +323,9 @@ async def scan(message: Message, owner: int, state: FSMContext, received_ms: int
         )
         await state.set_data({"preferred_language": language(data), "mode": setting})
     except HTTPException as e:
+        if e.status_code == 422:
+            from telegram_screening import WARNINGS, NEXT_STEP
+            return await message.answer(WARNINGS["UnverifiedPhoto"] + NEXT_STEP)
         await message.answer(
             e.detail if language(data) == "en" else phrase("invalid", data)
         )

@@ -144,6 +144,8 @@ If your gateway offers these model IDs, create two separately named **Compatible
 
 Under **Routing and analysis settings**, select **Priority**, choose **FAST** as the default and **Save settings**. Authorize fallback only if photos may be sent to another enabled provider. On the exact configured gateway endpoint, the FAST Astra route requests priority processing and uses local Khmer advice for Khmer output. The gateway may ignore the request. Routing priority controls provider order and cannot guarantee a response within ten seconds.
 
+All models respect the configured retry count and share provider cooldowns through Redis. After a rate limit the worker follows Retry-After (60 seconds by default), with up to 120 seconds of cooldown waiting per photo per provider, separate from the FAST request deadline. Longer waits are saved in MySQL. The scheduler resumes pending photos after the cooldown, keeping completed album photos and respecting the remaining retry count. Changing the configured model or endpoint allows a fresh route to run on the next scheduler check. OpenAI-compatible requests switch to buffered responses after stream failures. Retries can incur additional charges. Fallback still requires explicit configuration.
+
 Other adapters include Gemini (model-specific `generateContent` endpoint), Ollama (`/api/generate`) and Custom (flat model, prompt and base64 image fields plus a dotted result path). Review [implementation status](docs/status.md) before using fleet photos.
 
 The gateway-specific FAST path also recognizes `codex/gpt-6.3-astra`. Khmer FAST uses numeric part IDs and streamed JSON. It validates the complete response before annotating. STANDARD and ADVANCED use the Medium route and can take longer. ADVANCED can incur a second request.
@@ -168,6 +170,8 @@ Polling works from a local Docker installation with outbound internet access. It
 ```
 
 5. Expect **one reply per unique photo**. The annotated JPEG includes driver guidance and the numbered AI findings in its caption. A temporary receipt appears during processing and is removed after the last result for the upload is sent. Open **Telegram bot → Recent uploads** for the full report.
+
+**Telegram photo screening** runs inside the configured vision request in every mode. The provider sees the image and normal charges may apply. Use HTTPS for confidential uploads. The bot accepts identifiable vehicles, trailers, shipping containers and relevant close-ups. Inappropriate, unrelated or unverifiable images receive a private Khmer warning without action buttons. Only approved photos can appear in group messages, Quick View or shared reports, including in mixed albums. Older Telegram images without a screening decision are also excluded from these links. Originals remain in private inspection storage. AI screening can make mistakes and does not ban accounts.
 
 Each finding has a number, severity label and color. 🛑 marks critical damage, 🔶 major, 🟡 moderate, 🔵 minor and ◻️ unknown. The image and Quick View include all findings. Telegram captions display up to five numbered findings with severity icons and advice. Priority goes to critical, major and safety-flagged findings. Quick View includes the rest.
 

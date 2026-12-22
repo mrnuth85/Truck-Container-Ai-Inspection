@@ -91,7 +91,7 @@ def test_priority_request_scope_and_confirmation(monkeypatch, capsys):
                     assert body["service_tier"] == "priority"
                 else:
                     assert "service_tier" not in body
-                value = dict(vehicle_type="UNKNOWN", components=[], damages=[])
+                value = dict(screen="allow", vehicle_type="TRUCK", components=[], damages=[])
                 return httpx.Response(
                     200,
                     json=dict(

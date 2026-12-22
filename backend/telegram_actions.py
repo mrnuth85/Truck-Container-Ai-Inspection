@@ -49,6 +49,9 @@ def totals(db):
 
 
 def keyboard(db, photo, run):
+    from telegram_screening import WARNINGS
+    if photo.error in WARNINGS:
+        return None
     enabled = settings(db)
     keys = [k for k in LABELS if enabled[k] and (photo.result or k == "retry")]
     if not keys:

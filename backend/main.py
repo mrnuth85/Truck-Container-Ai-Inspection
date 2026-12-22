@@ -1,9 +1,12 @@
 import driver_advice
+from model_catalog import CatalogRequest, ModelTest, catalog_key, load_models
+from vision import cooldown, GatewayThrottle, retry_after
 import sign_in
 from telegram_config import configuration, verify_bot
 import telegram_actions
 import telegram_group
 import quick_view
+from telegram_screening import shareable
 import monitor
 import browser_push
 from db import PushDevice, TelegramTiming
@@ -287,12 +290,48 @@ def save_provider(data: Config, id: int | None = None, user=ADMIN, db=DB):
     return {"id": p.id}
 
 
+@app.post("/api/providers/models")
+async def provider_models(data: CatalogRequest, id: int | None = None, user=ADMIN, db=DB):
+    provider = db.get(Provider, id) if id is not None else None
+    require(id is None or provider, "Provider not found", 404)
+    return await load_models(data, provider)
+
+
+@app.post("/api/providers/test-model")
+async def test_draft_model(data: ModelTest, id: int | None = None, user=ADMIN, db=DB):
+    saved = db.get(Provider, id) if id is not None else None
+    require(id is None or saved, "Provider not found", 404)
+    key = catalog_key(data, saved)
+    draft = Provider(
+        id=id, adapter=data.adapter, endpoint=data.endpoint, model=data.model,
+        mapping=data.mapping, modes=[data.mode],
+        secret=cipher().encrypt(key.encode()).decode() if key else None,
+    )
+    if saved:
+        draft.requests_per_minute = saved.requests_per_minute
+        draft.daily_micro_usd = saved.daily_micro_usd
+        draft.estimated_micros = saved.estimated_micros
+    return await probe_model(draft)
+
+
 @app.post("/api/providers/{id}/test")
 async def test_provider(id: int, user=ADMIN, db=DB):
-    import base64
-
     p = db.get(Provider, id)
     require(p, "Provider not found", 404)
+    return await probe_model(p)
+
+
+async def probe_model(p):
+    import base64
+    import math
+
+    try:
+        check_url(p.endpoint, p.adapter)
+    except ValueError:
+        raise HTTPException(422, "Enter an approved vision endpoint.") from None
+    wait = await cooldown(p)
+    if wait:
+        raise HTTPException(503, f"Rate limited. Try again in {math.ceil(wait)} seconds.")
     buf = io.BytesIO()
     Image.new("RGB", (256, 256), "white").save(buf, "JPEG")
     start = time.monotonic()
@@ -301,6 +340,12 @@ async def test_provider(id: int, user=ADMIN, db=DB):
             await vision_request(
                 client, p, base64.b64encode(buf.getvalue()).decode(), p.modes[0]
             )
+    except (GatewayThrottle, httpx.HTTPStatusError) as exc:
+        if isinstance(exc, GatewayThrottle) or exc.response.status_code == 429:
+            seconds = exc.seconds if isinstance(exc, GatewayThrottle) else retry_after(exc.response.headers)
+            await cooldown(p, seconds)
+            raise HTTPException(503, f"Rate limited. Try again in {seconds} seconds.") from None
+        raise HTTPException(422, f"Provider returned HTTP {exc.response.status_code}. Check the model, endpoint and key.") from None
     except Exception as e:
         raise HTTPException(422, "Vision test failed: " + type(e).__name__)
     return {"duration_ms": round((time.monotonic() - start) * 1000)}
@@ -664,8 +709,8 @@ def read_share(req: Request, db=DB):
 def public_inspection(req: Request, response: Response, db=DB):
     item, selected = quick_view.resolve(db, req.headers.get("x-report", ""))
     response.headers["Cache-Control"] = "private, no-store"
-    photos = db.query(Photo.id).filter_by(inspection=item.id).order_by(Photo.telegram_message_id, Photo.id)
-    ids = [pid for (pid,) in photos]
+    photos = db.query(Photo).filter_by(inspection=item.id).order_by(Photo.telegram_message_id, Photo.id)
+    ids = [photo.id for photo in photos if shareable(photo)]
     require(selected in ids, "Missing photo", 404)
     return dict(ref=item.ref(), photo_ids=ids, selected=selected, status=item.status)
 
@@ -676,7 +721,7 @@ def public_photo(pid: str, req: Request, response: Response, image: Literal["ori
 
     item, _ = quick_view.resolve(db, req.headers.get("x-report", ""))
     photo = db.query(Photo).filter_by(id=pid, inspection=item.id).first()
-    require(photo, "Missing photo", 404)
+    require(photo and shareable(photo), "Missing photo", 404)
     headers = {"Cache-Control": "private, no-store"}
     if not image:
         response.headers.update(headers)
@@ -743,7 +788,7 @@ def original(
     p = db.get(Photo, pid)
     require(p, "Missing image", 404)
     if req.headers.get("x-report"):
-        require(shared(db, req.headers["x-report"]).id == p.inspection)
+        require(shared(db, req.headers["x-report"]).id == p.inspection and shareable(p))
     else:
         item_for(db, current(req, db), p.inspection)
     if preview or thumbnail:

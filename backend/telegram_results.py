@@ -151,7 +151,7 @@ def caption(photo, ref, link="", *, sender=None, submitted_at=None):
         ),
     )
     # Reserve the full driver instruction before fitting individual findings.
-    lines = [f"AI · {ref}"]
+    lines = [f"#{ref}" if sender else f"AI · {ref}"]
     if sender:
         label = "អ្នកផ្ញើ" if km else "Sender"
         lines.append(f"👤 {label} · {sender}")
@@ -337,12 +337,20 @@ def reply_context(chat, photo):
 
 
 def deliver(token, chat, photo, ref, link=""):
+    from telegram_screening import WARNINGS, NEXT_STEP
+    warning = WARNINGS.get(getattr(photo, "error", None))
+    invalid_json = getattr(photo, "error", None) in ("Invalid model JSON", "Duplicate JSON keys")
     data = reply_context(chat, photo)
-    if markup := getattr(photo, "reply_markup", None):
+    if not warning and (markup := getattr(photo, "reply_markup", None)):
         data["reply_markup"] = json.dumps(markup, ensure_ascii=False)
-    text = caption(photo, ref, link)
+    if invalid_json:
+        text = (f"⚠️ {ref} · AI returned an unreadable result. Please try again later."
+                if photo.telegram_language == "en" else
+                f"⚠️ {ref} · មិនអាចអានលទ្ធផលពីសេវា AI បានទេ។ សូមសាកល្បងម្ដងទៀតនៅពេលក្រោយ។")
+    else:
+        text = warning + NEXT_STEP if warning else caption(photo, ref, link)
     try:
-        jpeg = annotated(photo) if photo.result else None
+        jpeg = annotated(photo) if photo.result and not warning else None
     except OSError:
         jpeg = None
     method = "sendPhoto" if jpeg else "sendMessage"
@@ -380,4 +388,33 @@ def delete_confirmation(token, receipt):
             and "message to delete not found" in data.get("description", "").lower()
         )
     except (httpx.HTTPError, ValueError):
+        return False
+
+
+def show_retry_time(token, receipt, ref, due):
+    """Update only the original private receipt, never post a second message."""
+    if receipt.delivered or str(receipt.bot_id) != token.partition(":")[0]:
+        return False
+    local = datetime.fromtimestamp(due, timezone(timedelta(hours=7)))
+    text = (
+        f"✅ បានទទួលរូបថតហើយ · {ref}\n"
+        "⏳ សេវា AI បានកំណត់ចំនួនសំណើជាបណ្ដោះអាសន្ន។\n"
+        f"🔄 ប្រព័ន្ធនឹងសាកល្បងម្ដងទៀតដោយស្វ័យប្រវត្តិ ក្រោយម៉ោង {local:%H:%M} "
+        f"ថ្ងៃទី {local:%d/%m/%Y} (ម៉ោងកម្ពុជា)។\n"
+        "សូមរង់ចាំ។ មិនចាំបាច់ផ្ញើរូបថតម្ដងទៀតទេ។"
+    )
+    try:
+        response = telegram_client().post(
+            f"https://api.telegram.org/bot{token}/editMessageText",
+            data=dict(chat_id=receipt.chat_id, message_id=receipt.message_id, text=text),
+            timeout=6,
+        )
+        body = response.json()
+        if response.status_code == 400 and "message is not modified" in body.get("description", "").lower():
+            return True
+        message = body.get("result") or {}
+        return (body.get("ok") is True and message.get("message_id") == receipt.message_id
+                and message.get("chat", {}).get("id") == receipt.chat_id
+                and message.get("text") == text)
+    except (httpx.HTTPError, ValueError, AttributeError):
         return False

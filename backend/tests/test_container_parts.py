@@ -32,7 +32,7 @@ def test_streamed_container_result(monkeypatch):
         assert body["stream"] and body["service_tier"] == "priority"
         raw = json.dumps(
             dict(
-                v="CONTAINER",
+                screen="allow", v="CONTAINER",
                 s="BL",
                 c=[33, 46, 17],
                 d=[[46, 2, "broken", [50, 200, 120, 80]], [17, 3, "bent", None]],

@@ -1,3 +1,4 @@
+from telegram_screening import WARNINGS
 from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 from statistics import mean
@@ -38,6 +39,7 @@ def settings(db):
 
 def route(db, mode, policy):
     choices = []
+    throttled = []
     for p in (
         db.query(Provider)
         .filter_by(enabled=True)
@@ -50,17 +52,18 @@ def route(db, mode, policy):
             .filter(
                 Attempt.provider == p.name,
                 Attempt.model == p.model,
-                Attempt.outcome != "cached",
+                Attempt.outcome.notin_(["cached", *WARNINGS]),
             )
             .order_by(Attempt.id.desc())
             .limit(50)
             .all()
         )
-        if (
+        circuit_open = (
             len(attempts) >= 3
             and attempts[0].created > now() - 120
             and all(a.outcome != "ok" for a in attempts[:3])
-        ):
+        )
+        if circuit_open and not any(a.outcome in ("HTTP 429", "RateLimit") for a in attempts[:3]):
             continue
         times = [a.duration_ms for a in attempts if a.outcome == "ok"]
         score = {
@@ -71,6 +74,10 @@ def route(db, mode, policy):
             "quality": -p.quality,
             "fastest": mean(times) if times else float("inf"),
         }[policy.strategy]
-        choices.append((score, p))
+        (throttled if circuit_open else choices).append((score, p))
+    # Prefer healthy routes, but let the worker wait out a shared cooldown
+    # instead of treating the only configured model as unavailable.
+    if not choices:
+        choices = throttled
     ordered = [p for _, p in sorted(choices, key=lambda v: v[0])]
     return ordered if policy.fallback else ordered[:1]

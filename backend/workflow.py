@@ -107,12 +107,17 @@ def move(db, item, status, user=None, note=""):
 
 
 def queue(db, item, user):
+    from telegram_screening import WARNINGS
+    from db import VisionWait
+    db.query(VisionWait).filter(VisionWait.photo.in_(db.query(Photo.id).filter_by(inspection=item.id))).delete(synchronize_session=False)
     item.bypass_cache = item.status != "DRAFT"
     move(db, item, "SUBMITTED", user)
     item.run = uid()
     item.error = None
     item.notified = False
     for p in db.query(Photo).filter_by(inspection=item.id):
+        if p.error in WARNINGS:
+            continue
         p.result = p.error = p.provider = p.model = p.duration_ms = None
     move(db, item, "AI_QUEUED", user)
 
@@ -353,6 +358,9 @@ def report(db, item, shared=False):
     data = summary(db, item)
     data["driver_cleared"] = cleared(db, item)
     photos = db.query(Photo).filter_by(inspection=item.id).all()
+    if shared:
+        from telegram_screening import shareable
+        photos = [p for p in photos if shareable(p)]
     data["photos"] = [
         public(
             p,
