@@ -24,6 +24,7 @@ app.conf.update(
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
     task_routes={
+        "jobs.cleanup_trash": {"queue": "sv.exports"},
         "jobs.export_pdf": {"queue": "sv.exports"},
         "jobs.prepare_reply": {"queue": "sv.notifications"},
         "jobs.browser_alerts": {"queue": "sv.notifications"},
@@ -31,8 +32,19 @@ app.conf.update(
         "jobs.notify": {"queue": "sv.notifications"},
         "jobs.recover": {"queue": "sv.notifications"},
     },
-    beat_schedule={"recover": {"task": "jobs.recover", "schedule": 30.0}},
+    beat_schedule={
+        "recover": {"task": "jobs.recover", "schedule": 30.0},
+        "cleanup-trash": {"task": "jobs.cleanup_trash", "schedule": 300.0},
+    },
 )
+
+
+@app.task
+def cleanup_trash():
+    from inspection_delete import purge_expired
+
+    with Session() as db:
+        return purge_expired(db)
 
 
 @app.task

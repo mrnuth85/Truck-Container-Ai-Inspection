@@ -1,5 +1,6 @@
-"""Admin deletion of an explicit, bounded selection of inspections."""
+"""Admin trash management and scheduled expiry of inspections."""
 
+import logging
 from typing import Annotated
 
 from pydantic import BaseModel, Field
@@ -7,9 +8,29 @@ from pydantic import BaseModel, Field
 from db import (
     Attempt, Event, Export, GroupDelivery, Inspection, Notice, Photo, PushDelivery,
     Repair, RepairImage, Revision, Share, Submission, TelegramConfirmation,
-    TelegramReply, TelegramTiming, VisionWait, User, audit, now, storage,
+    TelegramReply, TelegramTiming, VisionWait, User, TrashSettings, audit, now, storage,
 )
 from workflow import require
+
+
+DAY = 86400
+RETENTION = 30 * DAY
+
+
+class RetentionSetting(BaseModel):
+    enabled: bool = Field(strict=True)
+
+
+def set_retention(db, user, enabled):
+    setting = db.get(TrashSettings, 1, with_for_update=True)
+    if setting is None:
+        setting = TrashSettings(id=1, enabled=False)
+        db.add(setting)
+    if setting.enabled != enabled:
+        setting.enabled = enabled
+        audit(db, user, "Enabled 30-day Trash cleanup" if enabled else "Disabled 30-day Trash cleanup")
+    db.commit()
+    return {"enabled": enabled}
 
 
 class Selection(BaseModel):
@@ -25,8 +46,13 @@ def trash_page(db, page):
     total = query.count()
     rows = query.order_by(Inspection.deleted_at.desc(), Inspection.id.desc()).offset((page - 1) * 20).limit(20).all()
     admins = dict(db.query(User.id, User.email).filter(User.id.in_([i.deleted_by for i, _ in rows])).all())
-    return {"total": total, "items": [
+    setting = db.get(TrashSettings, 1)
+    enabled = bool(setting and setting.enabled)
+    stamp = now()
+    return {"total": total, "auto_delete": enabled, "items": [
         dict(id=i.id, ref=i.ref(), status=i.status, source=i.source, purpose=i.purpose,
+             purge_at=i.deleted_at + RETENTION if enabled else None,
+             days_left=max(0, (i.deleted_at + RETENTION - stamp + DAY - 1) // DAY) if enabled else None,
              sender=u.telegram_name or u.email, deleted_at=i.deleted_at, deleted_by=admins.get(i.deleted_by))
         for i, u in rows
     ]}
@@ -63,6 +89,35 @@ def change_selection(db, user, selection, action):
         db.commit()
         return {"trashed": len(items)}
 
+    return _purge(db, items, exports, user)
+
+
+def purge_expired(db):
+    # Serialize each bounded batch with admin changes. Never trust a queued
+    # snapshot of either the setting or the original Trash timestamp.
+    setting = db.get(TrashSettings, 1, with_for_update=True)
+    if not setting or not setting.enabled:
+        return 0
+    busy = db.query(Export.inspection).filter(Export.status == "processing")
+    items = (db.query(Inspection).execution_options(include_trash=True)
+             .filter(Inspection.deleted_at <= now() - RETENTION,
+                     Inspection.status.notin_(("AI_PROCESSING", "AI_PRELIMINARY_COMPLETED")),
+                     ~Inspection.id.in_(busy))
+             .order_by(Inspection.deleted_at, Inspection.id).limit(50).with_for_update().all())
+    if not items:
+        return 0
+    exports = (db.query(Export).filter(Export.inspection.in_([i.id for i in items]))
+               .with_for_update().all())
+    if any(job.status == "processing" for job in exports):
+        return 0
+    result = _purge(db, items, exports, None)
+    if result["cleanup_failed"]:
+        logging.error("Trash cleanup could not unlink %s files", result["cleanup_failed"])
+    return result["deleted"]
+
+
+def _purge(db, items, exports, user):
+    ids = [item.id for item in items]
     photos = [pid for pid, in db.query(Photo.id).filter(Photo.inspection.in_(ids))]
     repairs = db.query(Repair.id).filter(Repair.inspection.in_(ids))
     images = [pid for pid, in db.query(RepairImage.id).filter(RepairImage.repair.in_(repairs))]
@@ -76,7 +131,7 @@ def change_selection(db, user, selection, action):
     # Keep the audit trail while removing references to deleted rows.
     db.query(Event).filter(Event.inspection.in_(ids)).update({Event.inspection: None}, synchronize_session=False)
     for item in items:
-        audit(db, user, "Deleted inspection", note=item.ref())
+        audit(db, user, "Deleted inspection" if user else "Expired after 30 days in Trash", note=item.ref())
     db.query(Inspection).filter(Inspection.id.in_(ids), Inspection.deleted_at.isnot(None)).delete(synchronize_session=False)
     db.commit()
 

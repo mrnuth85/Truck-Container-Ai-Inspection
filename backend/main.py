@@ -1,5 +1,5 @@
 import driver_advice
-from inspection_delete import Selection, change_selection, trash_page
+from inspection_delete import RetentionSetting, Selection, change_selection, set_retention, trash_page
 from model_catalog import CatalogRequest, ModelTest, catalog_key, load_models
 from vision import cooldown, GatewayThrottle, retry_after
 import sign_in
@@ -417,6 +417,11 @@ def remove_inspections(data: Selection, user=ADMIN, db=DB):
 @app.get("/api/admin/trash")
 def list_trash(page: int = Query(1, ge=1), user=ADMIN, db=DB):
     return trash_page(db, page)
+
+
+@app.put("/api/admin/trash/retention")
+def update_retention(data: RetentionSetting, user=ADMIN, db=DB):
+    return set_retention(db, user, data.enabled)
 
 
 @app.post("/api/admin/trash/restore")

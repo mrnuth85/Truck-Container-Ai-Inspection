@@ -131,6 +131,12 @@ class Provider(Base):
     mapping = Column(JSON)
 
 
+class TrashSettings(Base):
+    __tablename__ = "trash_settings"
+    id = Column(Integer, primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=False)
+
+
 class Inspection(Base):
     __tablename__ = "inspections"
     id = Column(Integer, primary_key=True)

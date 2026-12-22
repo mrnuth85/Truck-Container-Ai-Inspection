@@ -3006,6 +3006,7 @@ def test_delete_selection_guardrails(client):
         pid = db.query(Photo).filter_by(inspection=a).one().id
     inspector = sign("inspector")
     assert inspector.get("/api/admin/trash").status_code == 403
+    assert inspector.put("/api/admin/trash/retention", json={"enabled": True}).status_code == 403
     for route in (path, "/api/admin/trash/purge", "/api/admin/trash/restore"):
         assert inspector.post(route, json={"ids":[a]}).status_code == 403
         assert client.post(route, json={"ids":[a]}, headers={"x-csrf":"bad"}).status_code == 403
@@ -3044,3 +3045,46 @@ def test_trash_visibility_and_resume(client):
     with Session() as db:
         assert pipeline.locked(db, iid, item.run).status == item.status
         assert db.query(Event).filter_by(action="Restored inspection", inspection=iid).count() == 1
+
+
+def test_trash_retention(client, monkeypatch):
+    import inspection_delete
+    import jobs
+    from db import Event, Photo, storage, now
+
+    stamp = now()
+    monkeypatch.setattr(inspection_delete, "now", lambda: stamp)
+    path = "/api/admin/trash"
+    config = path + "/retention"
+    a, b, active = [upload(client) for _ in range(3)]
+    with Session() as db:
+        pid = db.query(Photo.id).filter_by(inspection=a).scalar()
+    assert client.post("/api/inspections/delete-selected", json={"ids": [a, b]}).is_success
+    page = client.get(path).json()
+    assert not page["auto_delete"] and page["items"][0]["days_left"] is None
+    assert client.put(config, json={"enabled": "true"}).status_code == 422
+    assert client.put(config, json={"enabled": True}, headers={"x-csrf":"wrong"}).status_code == 403
+    assert client.put(config, json={"enabled": True}).is_success
+    page = client.get(path).json()
+    assert page["auto_delete"] and page["items"][0]["days_left"] == 30
+    assert page["items"][0]["purge_at"] == stamp + 30 * 86400
+    stamp += 30 * 86400 - 1
+    assert client.get(path).json()["items"][0]["days_left"] == 1
+    assert jobs.cleanup_trash() == 0
+    assert client.post(path + "/restore", json={"ids": [b]}).is_success
+    assert client.post("/api/inspections/delete-selected", json={"ids": [b]}).is_success
+    stamp += 1
+    rows = {r["id"]: r for r in client.get(path).json()["items"]}
+    assert rows[a]["days_left"] == 0 and rows[b]["days_left"] == 30
+    assert client.put(config, json={"enabled": False}).is_success
+    assert jobs.cleanup_trash() == 0 and (storage / pid).exists()
+    assert client.put(config, json={"enabled": True}).is_success
+    assert jobs.app.conf.beat_schedule["cleanup-trash"]["task"] == jobs.cleanup_trash.name
+    assert jobs.cleanup_trash() == 1
+    assert jobs.cleanup_trash() == 0
+    assert not (storage / pid).exists()
+    assert [r["id"] for r in client.get(path).json()["items"]] == [b]
+    assert client.get(f"/api/inspections/{active}").is_success
+    with Session() as db:
+        assert db.query(Event).filter_by(action="Expired after 30 days in Trash", actor=None).count() == 1
+        assert db.query(Event).filter_by(action="Enabled 30-day Trash cleanup", actor=1).count() == 2

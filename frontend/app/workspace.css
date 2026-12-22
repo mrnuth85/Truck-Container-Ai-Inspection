@@ -1260,3 +1260,17 @@ button.restoreSelection[data-slot='alert-dialog-action'] { background: #00776b; 
   .trashRow .inspectionCheck { grid-row: 1 / 4; align-self: start; }
   .trashList .selectionBar button[data-slot='button'] { margin-left: 0; }
 }
+.trashPolicy { display: flex; gap: 14px; align-items: center; padding: 16px 20px;
+  border-top: 1px solid var(--line); background: color-mix(in srgb, var(--accent) 5%, transparent); font-size: 14px; }
+.trashPolicy svg { flex: none; color: var(--sub); }
+.trashPolicy label { display: flex; align-items: center; gap: 10px; margin: 0 0 0 auto; cursor: pointer; }
+.trashPolicy p { margin: 4px 0 0; color: var(--sub); font-size: 13px; }
+.trashDeadline[data-soon='true'] strong, .trashPolicy [role='alert'] { color: #d74a35; }
+@media (min-width: 761px) {
+  .trashRow[data-expiry='true'] { grid-template-columns: auto 1fr 1fr 1fr 1fr; }
+}
+@media (max-width: 760px) {
+  .trashDeadline { grid-column: 2; }
+  .trashPolicy { flex-wrap: wrap; gap: 10px; }
+  .trashPolicy > div { flex: 1 1 155px; }
+}

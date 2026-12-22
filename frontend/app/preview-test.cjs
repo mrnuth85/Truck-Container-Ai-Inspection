@@ -241,3 +241,11 @@ for(const text of ['Restore','Delete permanently','Test sender','Deleted by Admi
 assert.match(render(TrashList,{...trashProps,km:true}),/ស្ដារឡើងវិញ/)
 assert.match(render(TrashList,{...trashProps,data:{items:[],total:0}}),/Trash is empty/)
 console.log('Admin Trash navigation, actions, pagination, Khmer and empty state passed')
+assert.match(trashMarkup,/Auto-delete after 30 days/)
+assert.doesNotMatch(trashMarkup,/days left|Due for deletion/)
+const expiryMarkup = (km=false)=>render(TrashList,{...trashProps,km,data:{auto_delete:true,total:3,
+  items:[30,1,0].map((days_left,id)=>({...item,id,days_left,deleted_at:item.created,purge_at:item.created+2592000}))}})
+assert.match(expiryMarkup(),/30 days left/)
+assert.match(expiryMarkup(),/1 day left/)
+assert.match(expiryMarkup(),/Due for deletion/)
+assert.match(expiryMarkup(true),/នៅសល់ 30 ថ្ងៃ/)
