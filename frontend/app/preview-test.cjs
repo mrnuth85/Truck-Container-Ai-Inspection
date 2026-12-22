@@ -213,8 +213,10 @@ console.log('Bilingual login, default session and retry timer passed')
 const GroupSettings=require('./telegram-group').default
 const group={chat:'-1234',title:'Fleet',enabled:true,alerts:true,forwarded:3,flagged:1,errors:0,focus:[]}
 const groupHTML=render(GroupSettings,{group,km:false,connected:true})
-for(const value of ['Fleet','Results on','-1234','Send annotated results only','1 result sent','Every completed Telegram photo result','Check access','Save group'])assert.ok(groupHTML.includes(value))
-assert.match(render(GroupSettings,{group,km:true,connected:false}),/បានផ្អាក/)
+for(const value of ['Fleet','Results on','-1234','Send results and unrelated photo warnings','Inappropriate and unverified images stay private.','1 result sent','Every completed Telegram photo result','Check access','Save group'])assert.ok(groupHTML.includes(value))
+const groupKM=render(GroupSettings,{group,km:true,connected:false})
+assert.match(groupKM,/បានផ្អាក/)
+assert.match(groupKM,/ផ្ញើលទ្ធផល និងការព្រមានអំពីរូបភាពមិនពាក់ព័ន្ធ/)
 console.log('Telegram group controls passed')
 const quickMarkup=render(require('./inspection-photo').default,{item:{quick:true,ref:'INS/test',photo_ids:['a','b'],selected:'b'},km:false})
 assert.match(quickMarkup,/Quick View/)

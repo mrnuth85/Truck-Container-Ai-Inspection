@@ -264,6 +264,7 @@ def notify(id, run):
                 db.rollback()
                 return
             photo.telegram_sent_run = run
+            warn_group = telegram_group.queue_warning(db, photo)
             receipt = db.get(TelegramConfirmation, id) if last else None
             cleanup = (
                 receipt is not None
@@ -275,6 +276,8 @@ def notify(id, run):
             photo.telegram_driver_run = run
             if last:
                 item.notified = True
+        if warn_group:
+            telegram_group.schedule(photo.id)
         if cleanup:
             cleanup_confirmation(id)
         if last:

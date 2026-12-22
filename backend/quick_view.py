@@ -51,6 +51,11 @@ def base_url():
             return base
         if url.scheme == "http" and env.get("TELEGRAM_QUICK_VIEW_URL"):
             host = ip_address(url.hostname)
+            # Public HTTP requires explicitly approving the exact IPv4 origin.
+            if (host.version == 4 and host.is_global and not host.is_multicast
+                    and url.port and base == f"http://{host}:{url.port}"
+                    and base == env.get("TELEGRAM_QUICK_VIEW_HTTP_ORIGIN")):
+                return base
             if (
                 host.version == 4
                 and host.is_private

@@ -1230,7 +1230,9 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch, receipt_a
     import telegram_group
     from db import TelegramGroup
 
-    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL","http://192.168.0.49:8087")
+    origin = "http://1.1.1.1:8087" if receipt_available else "http://192.168.0.49:8087"
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL", origin)
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_HTTP_ORIGIN", origin)
     group_calls = []
     monkeypatch.setattr(telegram_group, "configuration", jobs.configuration)
     monkeypatch.setattr(telegram_group, "schedule", jobs.group_send.run)
@@ -1279,7 +1281,7 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch, receipt_a
         assert request.url.path == "/bot12345:fake/sendPhoto"
         body = request.read()
         assert "ផ្អាកការប្រើប្រាស់".encode() in body
-        assert b"/view#view=" in body
+        assert (origin + "/view#view=").encode() in body
         assert b"image/jpeg" in body and b'"message_id": 93' in body
         assert "🟡 ១. គម្របម៉ាស៊ីនកំពិត".encode() in body
         assert "ពិនិត្យគម្របម៉ាស៊ីន។".encode() in body
@@ -1324,7 +1326,7 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch, receipt_a
     assert "🟡 ១. គម្របម៉ាស៊ីនកំពិត" in flag["caption"] and "reply_parameters" not in flag
     assert "ពិនិត្យគម្របម៉ាស៊ីន។" in flag["caption"] and "ផ្អាកការប្រើប្រាស់" in flag["caption"]
     url = json.loads(flag["reply_markup"])["inline_keyboard"][0][0]["url"]
-    assert url.startswith("http://192.168.0.49:8087/view#view=")
+    assert url.startswith(origin + "/view#view=")
     public = TestClient(main.app)
     public.headers["x-report"] = url.split("#view=")[1]
     meta = public.get("/api/public/inspection").json()
@@ -2742,13 +2744,22 @@ def test_telegram_screening_delivery(client, monkeypatch, mixed):
             telegram_group.deliver(p.id, recover_skipped=True)
         assert len(workflow.report(db, db.get(Inspection, item.id), True)["photos"]) == int(mixed)
     warnings = [(data, files) for method, data, files in calls if method == "sendMessage"]
-    assert len(calls) == 3 + 2 * mixed and len(warnings) == 3
+    assert len(calls) == 4 + 2 * mixed and len(warnings) == 3
+    alerts = [(data, files) for method, data, files in calls
+              if method == "sendPhoto" and "reply_markup" not in data]
+    assert len(alerts) == 1
+    alert, upload = alerts[0]
+    assert str(alert["chat_id"]) == "-321" and "ការព្រមាន" in alert["caption"]
+    assert item.ref() in alert["caption"] and "អ្នកផ្ញើ" in alert["caption"]
+    # Provider calls may run out of upload order. Compare against the actual verdict.
+    unrelated = next(p for p in blocked if p.error == "UnrelatedPhoto")
+    assert upload["photo"][1] == telegram_results.annotated(unrelated)
     for data, files in warnings:
         assert str(data["chat_id"]) == "777" and "សូមផ្ញើ" in data["text"]
         assert not files and "reply_markup" not in data
     assert {d["text"].splitlines()[0] for d, _ in warnings} == set(WARNINGS.values())
     if mixed:
-        photos = [data for method, data, files in calls if method == "sendPhoto" and files]
+        photos = [data for method, data, files in calls if method == "sendPhoto" and files and "reply_markup" in data]
         assert sorted(str(d["chat_id"]) for d in photos) == ["-321", "777"]
         guest = TestClient(main.app)
         path = "/api/public/inspection"
@@ -3139,3 +3150,17 @@ def test_three_day_trash_reminders(client, monkeypatch):
     stamp += 28 * 86400
     jobs.cleanup_trash()
     assert len(client.get("/api/notices").json()) == 1
+
+def test_public_http_quick_view_requires_exact_origin(monkeypatch):
+    import quick_view
+    origin = "http://1.1.1.1:8087"
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL", origin)
+    monkeypatch.delenv("TELEGRAM_QUICK_VIEW_HTTP_ORIGIN", raising=False)
+    assert not quick_view.base_url()
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_HTTP_ORIGIN", origin)
+    assert quick_view.base_url() == origin
+    for other in (origin + "/path", origin + "?x=1", origin + "#fragment",
+                  origin.replace("8087", "8088"), origin.replace("1.1.1.1", "1.0.0.1"),
+                  origin.replace("//", "//user@")):
+        monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL", other)
+        assert not quick_view.base_url()
