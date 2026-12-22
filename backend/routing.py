@@ -1,10 +1,18 @@
-from typing import Literal
+from typing import Annotated, Literal
 from pydantic import BaseModel, Field
 from statistics import mean
 from db import Attempt, Policy, Provider, now, env
 
 
+PhotoCount = Annotated[int, Field(strict=True, ge=1, le=50)]
+
+
+class UploadLimit(BaseModel):
+    upload_limit: PhotoCount
+
+
 class Settings(BaseModel):
+    upload_limit: PhotoCount = 12
     strategy: Literal["priority", "fastest", "cost", "quality"] = "priority"
     default_mode: Literal["FAST", "STANDARD", "ADVANCED"] = "FAST"
     fallback: bool = False

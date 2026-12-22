@@ -38,6 +38,7 @@ services:
     command: celery -A jobs worker -Q sv.analysis --concurrency=2 -l WARNING
   notifications:
     <<: *server
+    networks: [shared, viewer]
     # Both notification threads reuse the same Telegram HTTPS connection pool.
     command: python -m celery -A jobs worker -Q sv.notifications --pool=threads --concurrency=2 -l WARNING
   exports:
@@ -52,7 +53,7 @@ services:
   web:
     build: ./frontend
     ports: ["127.0.0.1:${APP_PORT:-8087}:80"]
-    networks: [shared]
+    networks: [shared, viewer]
     depends_on:
       api:
         condition: service_healthy
@@ -62,7 +63,17 @@ services:
       timeout: 5s
       retries: 6
     restart: unless-stopped
+  viewer-tunnel:
+    profiles: [quick-view]
+    image: cloudflare/cloudflared:2026.10.5
+    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "--url", "http://web:8090"]
+    networks: [viewer]
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
 networks:
+  viewer: {}
   shared:
     external: true
     name: sv-damage-shared

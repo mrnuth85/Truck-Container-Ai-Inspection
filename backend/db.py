@@ -410,3 +410,28 @@ class TelegramReply(Base):
     rating = Column(String(4))
     retried = Column(Boolean, nullable=False, default=False)
     __table_args__ = (UniqueConstraint("photo", "run"),)
+
+
+class TelegramGroup(Base):
+    __tablename__ = "telegram_group"
+    id = Column(Integer, primary_key=True)
+    chat = Column(BigInteger, nullable=False)
+    bot = Column(BigInteger, nullable=False)
+    title = Column(String(255), nullable=False)
+    enabled = Column(Boolean, nullable=False)
+    alerts = Column(Boolean, nullable=False)
+    revision = Column(String(32), nullable=False, default=uid)
+
+
+class GroupDelivery(Base):
+    __tablename__ = "telegram_group_delivery"
+    photo = Column(ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True)
+    revision = Column(String(32), nullable=False, index=True)
+    sender = Column(BigInteger, nullable=False)
+    forwarded = Column(BigInteger)
+    flagged = Column(BigInteger)
+    forwarded_ms = Column(BigInteger)
+    flagged_ms = Column(BigInteger)
+    attempts = Column(Integer, nullable=False, default=0)
+    due = Column(BigInteger, index=True, default=now)
+    error = Column(String(80))

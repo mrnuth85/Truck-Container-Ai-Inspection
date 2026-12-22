@@ -29,3 +29,17 @@ def test_urgent_including_second_pass_and_beyond_caption_limit():
     ]:
         result = dict(vehicle_type="UNKNOWN", damages=[], review_candidates=[issue])
         assert "ហាមប្រើប្រាស់" in advice([result])
+
+
+def test_clearance_does_not_override_safety_holds():
+    clean = dict(vehicle_type="CONTAINER", damages=[])
+    assert advice([clean], False).startswith("✅")
+    assert "Inspector cleared" in advice([clean], False, authorized=True)
+    for result in [
+        dict(clean, review_candidates=[dict(severity="MINOR")]),
+        dict(clean, quality_issues=["blur"]),
+        dict(clean, components=[dict(status="UNCERTAIN")]),
+        dict(clean, damages=[dict(severity="MAJOR", verified=True)]),
+        dict(clean, damages=[dict(severity="MINOR", verified=True, safety_warning="unsafe")]),
+    ]:
+        assert "✅" not in advice([result], False, authorized=True)

@@ -42,7 +42,8 @@ export async function api(path: string, body?: unknown, method = body ? 'POST' :
         : detail || 'Unable to complete request',
     );
   }
-  return path.startsWith('photos/') && method === 'GET' ? response.blob() : response.json();
+  const image = path.startsWith('photos/') || (path.startsWith('public/inspection/photos/') && path.includes('?image='));
+  return image && method === 'GET' ? response.blob() : response.json();
 }
 export function fields(f: HTMLFormElement) {
   return Object.fromEntries(new FormData(f)) as Record<string, string>;

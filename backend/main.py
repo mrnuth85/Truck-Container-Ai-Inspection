@@ -1,6 +1,9 @@
+import driver_advice
 import sign_in
 from telegram_config import configuration, verify_bot
 import telegram_actions
+import telegram_group
+import quick_view
 import monitor
 import browser_push
 from db import PushDevice, TelegramTiming
@@ -10,7 +13,7 @@ from datetime import date
 from db import Revision
 from db import Assignment, RepairImage, Notice, Export
 from workflow import validate
-from routing import settings, Settings
+from routing import settings, Settings, UploadLimit
 from db import Policy
 import io
 import csv
@@ -200,6 +203,7 @@ def me(req: Request, res: Response, user=ME, db=DB):
         public(user, "password"),
         csrf=req.state.login.csrf,
         default_mode=settings(db).default_mode,
+        upload_limit=settings(db).upload_limit,
     )
 
 
@@ -453,8 +457,8 @@ def upload(
 ):
     item = item_for(db, user, existing, True) if existing else None
     require(
-        len(files) <= 12 and sum(f.size or 0 for f in files) <= 60 * 1024**2,
-        "Upload up to 12 files and 60 MB",
+        len(files) <= settings(db).upload_limit and sum(f.size or 0 for f in files) <= 60 * 1024**2,
+        f"Upload up to {settings(db).upload_limit} files and 60 MB",
         413,
     )
     return summary(
@@ -514,6 +518,7 @@ def detail(id: int, user=ME, db=DB):
 
 
 class Change(BaseModel):
+    clear_driver: bool = Field(default=False, strict=True)
     status: str
     note: str = Field(default="", max_length=2000)
     technician: str = Field(default="", max_length=120)
@@ -526,6 +531,7 @@ class Change(BaseModel):
 def update(id: int, data: Change, user=ME, db=DB):
     item = item_for(db, user, id, True)
     status = data.status
+    require(not data.clear_driver or status == "APPROVED", "Clear use during approval only", 422)
     if status == "SUBMITTED":
         require(user.role in EDITORS)
         queue(db, item, user)
@@ -557,6 +563,11 @@ def update(id: int, data: Change, user=ME, db=DB):
                 "Verify all findings and resolve image failures first",
                 409,
             )
+            if data.clear_driver:
+                results = [p.result for p in db.query(Photo).filter_by(inspection=id)]
+                require(driver_advice.can_clear(results),
+                        "Resolve safety, quality and review issues before clearing container use", 409)
+                audit(db, user, "Driver use cleared", item, "In-person inspection confirmed")
         move(db, item, status, user, data.note)
         if status == "REPAIR_REQUIRED":
             db.add(
@@ -649,6 +660,42 @@ def read_share(req: Request, db=DB):
     return report(db, shared(db, req.headers.get("x-report", "")), True)
 
 
+@app.get("/api/public/inspection")
+def public_inspection(req: Request, response: Response, db=DB):
+    item, selected = quick_view.resolve(db, req.headers.get("x-report", ""))
+    response.headers["Cache-Control"] = "private, no-store"
+    photos = db.query(Photo.id).filter_by(inspection=item.id).order_by(Photo.telegram_message_id, Photo.id)
+    ids = [pid for (pid,) in photos]
+    require(selected in ids, "Missing photo", 404)
+    return dict(ref=item.ref(), photo_ids=ids, selected=selected, status=item.status)
+
+
+@app.get("/api/public/inspection/photos/{pid}")
+def public_photo(pid: str, req: Request, response: Response, image: Literal["original","annotated"] | None = None, db=DB):
+    from telegram_results import annotated, preview_findings
+
+    item, _ = quick_view.resolve(db, req.headers.get("x-report", ""))
+    photo = db.query(Photo).filter_by(id=pid, inspection=item.id).first()
+    require(photo, "Missing photo", 404)
+    headers = {"Cache-Control": "private, no-store"}
+    if not image:
+        response.headers.update(headers)
+        return dict(failed=bool(photo.error) or item.status == "FAILED",
+                    pending=not photo.result and not photo.error and item.status.startswith("AI_") and item.status != "AI_COMPLETED",
+                    **preview_findings(photo, authorized=driver_advice.cleared(db, item)))
+    if image == "annotated":
+        require(photo.result, "No analysis", 404)
+        content = annotated(photo, khmer=True, telegram_padding=False)
+    else:
+        with Image.open(storage / photo.id) as raw:
+            buf = io.BytesIO()
+            clean = ImageOps.exif_transpose(raw).convert("RGB")
+            clean.info.clear()
+            clean.save(buf, "JPEG", quality=92)
+            content = buf.getvalue()
+    return Response(content, media_type="image/jpeg", headers=headers)
+
+
 @app.get("/api/inspections/{id}/photos/{pid}/preview")
 def photo_preview(
     id: int, pid: str, response: Response, image: bool = False, user=ME, db=DB
@@ -667,12 +714,20 @@ def photo_preview(
             headers=headers,
         )
     response.headers.update(headers)
-    data = preview_findings(photo)
+    data = preview_findings(photo, authorized=driver_advice.cleared(db, item))
     if user.role in ADMINS and photo.source == "telegram":
         timing = db.get(TelegramTiming, pid)
         if timing and timing.run == item.run:
             data["delivery"] = timing.durations()
             data["delivery"]["pending"] = photo.telegram_driver_run != item.run and not item.notified
+            from db import GroupDelivery
+            group = db.get(GroupDelivery, pid)
+            if group:
+                data["delivery"]["group"] = dict(
+                    forward_ms=group.forwarded_ms - timing.received_ms if group.forwarded_ms else None,
+                    alert_ms=group.flagged_ms - timing.received_ms if group.flagged_ms else None,
+                    error=group.error, pending=group.due is not None and bool(photo.result) and item.status in telegram_group.RESULT_STATUSES,
+                )
     return dict(failed=bool(photo.error) or item.status == "FAILED", **data)
 
 
@@ -836,6 +891,18 @@ def progress(id: int, req: Request):
     )
 
 
+@app.put("/api/settings/upload-limit")
+def save_upload_limit(data: UploadLimit, user=ADMIN, db=DB):
+    row = db.query(Policy).filter_by(id=1).with_for_update().first()
+    if row:
+        row.settings = {**row.settings, **data.model_dump()}
+    else:
+        db.add(Policy(id=1, settings={**settings(db).model_dump(), **data.model_dump()}))
+    audit(db, user, "Upload limit changed", note=data.model_dump_json())
+    db.commit()
+    return data
+
+
 @app.get("/api/settings")
 def read_settings(user=ADMIN, db=DB):
     return settings(db)
@@ -843,6 +910,8 @@ def read_settings(user=ADMIN, db=DB):
 
 @app.put("/api/settings")
 def write_settings(data: Settings, user=ADMIN, db=DB):
+    if "upload_limit" not in data.model_fields_set:
+        data.upload_limit = settings(db).upload_limit
     db.merge(Policy(id=1, settings=data.model_dump()))
     audit(db, user, "Analysis settings changed", note=data.model_dump_json())
     db.commit()
@@ -1211,6 +1280,16 @@ class BotSettings(BaseModel):
     enabled: bool = False
 
 
+@app.post("/api/telegram/group/test")
+def test_group(data: telegram_group.Destination, user=ADMIN, db=DB):
+    return dict(title=telegram_group.verify(db, int(data.chat))["title"])
+
+
+@app.post("/api/telegram/group")
+def save_group(data: telegram_group.Settings, user=ADMIN, db=DB):
+    return telegram_group.save(db, data, user)
+
+
 @app.post("/api/telegram/actions")
 def save_actions(data: telegram_actions.Buttons, user=ADMIN, db=DB):
     from db import TelegramActionSettings
@@ -1279,6 +1358,8 @@ def telegram_status(
     )
     return dict(
         enabled=enabled,
+        upload_limit=settings(db).upload_limit,
+        group=telegram_group.settings(db, token),
         actions=telegram_actions.settings(db),
         action_totals=telegram_actions.totals(db),
         configured=bool(token),

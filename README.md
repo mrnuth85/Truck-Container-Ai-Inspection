@@ -169,7 +169,37 @@ Polling works from a local Docker installation with outbound internet access. It
 
 5. Expect **one reply per unique photo**. The annotated JPEG includes driver guidance and the numbered AI findings in its caption. A temporary receipt appears during processing and is removed after the last result for the upload is sent. Open **Telegram bot → Recent uploads** for the full report.
 
+Each finding has a number, severity label and color. 🛑 marks critical damage, 🔶 major, 🟡 moderate, 🔵 minor and ◻️ unknown. The image and Quick View include all findings. Telegram captions display up to five numbered findings with severity icons and advice. Priority goes to critical, major and safety-flagged findings. Quick View includes the rest.
+
+A ✅ beside “No clear damage visible” describes that photo only. An authorized reviewer can separately confirm in-person clearance in the **Approved** form after checking the container. Report approval by itself does not clear the driver. Confirmed permission appears in Quick View, the report and Telegram `/history` while the report is approved. A change to repair-required removes the clearance indication. Existing Telegram messages are unchanged.
+
 Serious damage or a safety warning triggers **Do not use**. Other concerns require an in-person inspection. Even a clear-looking photo cannot authorize loading or transport. If analysis fails, the retry message includes a hold instruction. Videos receive a request for clear still photos and are not analyzed.
+
+### Send final Telegram results to a group
+
+1. Add your bot to a trusted group or supergroup. Allow it to send photos.
+2. In **Telegram bot → Inspection group**, enter the negative numeric chat ID. **Check access** verifies the group name, membership and permissions without posting.
+3. Turn on **Send annotated results only** and choose **Save group**. The group receives the same annotated JPEG and AI caption as the submitter in one standalone photo message per successfully analyzed photo. The group caption shows the sender’s Telegram display name below the inspection reference, falling back to their @username if needed. A second line shows the submission time in Cambodia (UTC+7), for example `Tue, Dec 22 11:20 AM`. The original message and reply preview are excluded. Quick View still gives link holders access to the inspection photos.
+4. The group receives every completed Telegram photo result regardless of damage type or severity, including photos with no visible damage. For a partially successful album, only successful photos are posted after analysis finishes. Temporary confirmations, failure notices and private feedback controls stay in the sender’s chat.
+
+Web uploads and historical inspections are excluded. Retrying an already delivered photo does not repeat its group message. The panel shows results sent and errors for the current configuration. The worker retries transient failures via the 30-second recovery task. Pausing or switching groups cancels outstanding deliveries for the old configuration. A changed bot must be verified and saved again.
+
+### Sender and group Quick View
+
+For a permanent public hostname, point your HTTPS reverse proxy at the dedicated Docker origin `http://web:8090` on the viewer network. Keep dashboard port 80 private. Set `TELEGRAM_QUICK_VIEW_URL` to that HTTPS origin and recreate the notification worker. If absent, the app uses `TELEGRAM_PUBLIC_BASE_URL` when configured for HTTPS. A private IPv4 HTTP origin is supported for trusted Wi-Fi tests only. HTTP exposes the link and photos to network observers. Do not use localhost for phone links.
+
+For temporary mobile testing, add both lines to the local `.env` and run `docker compose up -d --build` after building the backend with `docker compose build setup`.
+
+```dotenv
+COMPOSE_PROFILES=quick-view
+TELEGRAM_QUICK_VIEW_URL=quick-tunnel
+```
+
+This starts a Cloudflare Quick Tunnel with a temporary HTTPS hostname. Cloudflare terminates TLS. The notification worker looks up the current hostname before sending each result. Restarting the connector can invalidate previous links. The Mac, Docker and tunnel must stay online. To stop public access, run `docker compose --profile quick-view stop viewer-tunnel`, remove the profile setting, restore the previous viewer URL and recreate the notifications worker.
+
+Sender and group captions include driver guidance and color-coded findings at every severity. Numbers match the complete annotated photo. **Quick View** opens the matching photo and its inspection album without signing in, including details that exceed Telegram message limits. Anyone with the link can view those photos until expiry. The encrypted token is carried in the URL fragment and sent to the read-only `/api/public/inspection` endpoints via the X-Report header. The existing report lifetime applies. Revoking report links or starting a new analysis run invalidates the viewer. Each successful private reply adds Quick View below any enabled feedback and retry buttons. The group receives its own link.
+
+### Reply buttons
 
 In **Telegram bot → System settings · Reply buttons**, admins can enable **👍 Good**, **👎 Bad** and **🔄 Retry** independently and select **Save actions**. All start off. New replies show the enabled buttons. Disabling a button also blocks its use on older replies. In webhook mode, include `callback_query` alongside `message` in allowed updates.
 
@@ -177,7 +207,7 @@ Only the original sender can rate a result. Changing a vote replaces it in the t
 
 Admins can open **Inspections → photo thumbnail → Telegram · Combined reply**. Timing starts at bot receipt and ends when Telegram accepts the reply, including retries. Historical two-message timings remain available. Telegram does not report when the driver actually viewed the message.
 
-Use `/inspect` for guided capture, `/language en` for English, `/mode STANDARD` or `/mode ADVANCED` for more detail, and `/history` for recent reports. Group chats are ignored. **Telegram accounts** lets administrators search by numeric ID, name or username and open the sender's photo history. New Telegram senders receive no dashboard login.
+Use `/inspect` for guided capture, `/language en` for English, `/mode STANDARD` or `/mode ADVANCED` for more detail, and `/history` for recent reports. Incoming group messages are ignored. **Telegram accounts** lets administrators search by numeric ID, name or username and open the sender's photo history. New Telegram senders receive no dashboard login.
 
 After the first save, the encrypted polling settings in MySQL override `TELEGRAM_ENABLED` and `TELEGRAM_BOT_TOKEN`. **Disable** retains the token. Revoke a compromised token in BotFather and save its replacement. Webhook mode is managed separately in `.env`. For mobile report links, set `TELEGRAM_PUBLIC_BASE_URL` to an approved HTTPS gateway reachable from the phone. A phone's localhost points to the phone.
 
@@ -232,7 +262,7 @@ The same-origin WebSocket at `/api/admin/live` checks the current session and co
 
 ## Inspection and review
 
-Choose **New inspection**, add the purpose and mode, and upload still JPEG, PNG or WebP images. Limits are 12 photos, 12 MiB each, 60 MiB total and 32 megapixels per image. Telegram accepts photos, documents and short albums. Use /inspect for guided capture, /language km or /language en for prompts, and /mode FAST, /mode STANDARD or /mode ADVANCED, then send evidence. Use /history to check recent reports.
+Choose **New inspection**, add the purpose and mode, and upload still JPEG, PNG or WebP images. Administrators can open **Telegram bot → System settings · Upload limit** to set the maximum photos per inspection for both Web and Telegram. Choose 1–5 or enter a custom count from 1 to 50 and select **Save limit**. The initial value is 12. Existing inspections are preserved. Each Telegram album or single submission is checked independently before download. Telegram's own album limits still apply. Limits remain 12 MiB per file, 60 MiB per upload and 32 megapixels per image. Telegram accepts photos, documents and short albums. Use /inspect for guided capture, /language km or /language en for prompts, and /mode FAST, /mode STANDARD or /mode ADVANCED, then send evidence. Use /history to check recent reports.
 
 The viewer shows the original, provisional observations, available boxes, visible component coverage and missing views. A blank location means human localization is needed. Check the vehicle identification and compare prior approved observations when available. Reanalysis replaces current findings. Submit for review. A supervisor starts review, corrects descriptions and boxes, verifies findings per photo and records the decision. Unprocessed evidence prevents approval. Approved inspections may proceed to repair assignment, technician work, verification and closure.
 

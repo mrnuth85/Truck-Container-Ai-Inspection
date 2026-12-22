@@ -1,3 +1,5 @@
+import UploadLimit from './upload-limit';
+import TelegramGroup from "./telegram-group";
 import { Badge } from '../components/ui/badge';
 import { Alert } from '../components/ui/alert';
 import { Switch } from '../components/ui/switch';
@@ -117,6 +119,7 @@ export default function Telegram({ km, navigate }: { km: boolean; navigate: (pat
   return (
     <div className="tg">
       {offline && <Alert className="error">Refresh failed. Status may be out of date.</Alert>}
+      {info.group && <TelegramGroup group={info.group} connected={info.enabled} km={km} refresh={refresh} />}
       <div className="tgCards">
         <Card asChild>
           <section className="panel">
@@ -242,6 +245,7 @@ export default function Telegram({ km, navigate }: { km: boolean; navigate: (pat
                 'ប្រព័ន្ធរក្សាទុកលេខសម្គាល់ Telegram ហើយធ្វើបច្ចុប្បន្នភាពឈ្មោះដោយស្វ័យប្រវត្តិ។',
               )}
             </small>
+            <UploadLimit limit={info.upload_limit} km={km} refresh={refresh} />
             {actions && (
               <div className="replySettings">
                 <h2>

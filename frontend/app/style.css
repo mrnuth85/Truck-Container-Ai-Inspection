@@ -62,9 +62,10 @@ form.row{margin-block:14px}
 .componentMap g{cursor:pointer}
 .componentMap g:hover rect{fill-opacity:.23}
 .panel:has(.componentMap){overflow:auto}
-.image span.MINOR{border-color:#ffcf27}
-.image span.MODERATE{border-color:#ff8417}
-.image span.CRITICAL{border-color:#870b18}
+.image span.MINOR{border-color:#1d4ed8}
+.image span.MODERATE{border-color:#eab308}
+.image span.MAJOR{border-color:#c2410c}
+.image span.CRITICAL{border-color:#b91c1c}
 .image span.UNKNOWN{border-color:#75828b}
 .stats strong{overflow-wrap:anywhere}
 .chartGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:16px}

@@ -1,3 +1,4 @@
+from driver_advice import cleared
 from telegram_flow import phrase, advance, language, status_text
 from routing import settings
 import asyncio
@@ -7,6 +8,8 @@ from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message
+from db import TelegramGroup
+from telegram_welcome import languages, menu, welcome
 from aiogram.fsm.storage.redis import RedisStorage, DefaultKeyBuilder
 from aiogram.fsm.context import FSMContext
 from fastapi import HTTPException
@@ -96,24 +99,76 @@ class PrivateSender(BaseMiddleware):
 dp.message.outer_middleware(PrivateSender())
 
 
-@dp.message(Command("start", "help", "upload", "settings"))
-async def help_user(message: Message, state: FSMContext):
+def preferences(data):
+    return {k: data[k] for k in ("mode", "preferred_language") if k in data}
+
+
+def menu_text(message, lang):
     with Session() as db:
-        default = settings(db).default_mode
-    mode = (await state.get_data()).get("mode", default)
-    if language(await state.get_data()) == "km":
-        return await message.answer(
-            "យើងរក្សាទុកលេខសម្គាល់ ឈ្មោះ និងឈ្មោះអ្នកប្រើ Telegram ជាមួយការត្រួតពិនិត្យរបស់អ្នក។\n"
-            "ផ្ញើរូបថត ឬប្រើ /inspect សម្រាប់ការត្រួតពិនិត្យ។ "
-            + mode
-            + "\n/history · /language en · /cancel"
+        group = db.get(TelegramGroup, 1)
+        sharing = bool(group and group.enabled and group.alerts and group.bot == message.bot.id)
+    return welcome(lang, sharing)
+
+
+@dp.message(Command("start"))
+async def start_user(message: Message, state: FSMContext):
+    data = await state.get_data()
+    lang = language(data)
+    # Starting fresh must accept a photo even after an unfinished guided prompt.
+    if data.get("step") in ("purpose", "mode", "vehicle"):
+        await state.set_data(preferences(data))
+    await message.answer(menu_text(message, lang), reply_markup=menu(lang))
+
+
+@dp.callback_query(F.data.in_({"menu:inspect", "menu:history", "menu:language", "menu:km", "menu:en"}))
+async def menu_action(query, state: FSMContext):
+    message = query.message
+    sender = query.from_user
+    if (not isinstance(message, Message) or message.chat.type != "private"
+            or message.chat.id != sender.id or sender.is_bot):
+        return await query.answer("មិនអាចប្រើបានទេ")
+    # Callback queries do not pass through PrivateSender's message middleware.
+    owner = await asyncio.to_thread(track_sender, sender)
+    if owner is None:
+        return await query.answer("គណនីនេះត្រូវបានផ្អាក។", show_alert=True)
+    await query.answer()
+    action = query.data.split(":")[1]
+    data = await state.get_data()
+    if action == "history":
+        return await history(message, owner, state)
+    if action == "inspect":
+        await state.set_data(dict(preferences(data), step="photo"))
+        return await message.answer(phrase("photo", data))
+    if action == "language":
+        prompt = "សូមជ្រើសរើសភាសា" if language(data) == "km" else "Choose a language"
+        return await message.edit_text(prompt, reply_markup=languages())
+    await state.update_data(preferred_language=action)
+    return await message.edit_text(menu_text(message, action), reply_markup=menu(action))
+
+
+@dp.message(Command("help", "upload", "settings"))
+async def help_user(message: Message, state: FSMContext):
+    data = await state.get_data()
+    with Session() as db:
+        policy = settings(db)
+    current = data.get("mode") or policy.default_mode
+    if language(data) == "km":
+        text = (
+            f"ផ្ញើរូបថត JPEG, PNG ឬ WebP រហូតដល់ {policy.upload_limit} រូប។\n"
+            f"របៀបបច្ចុប្បន្ន · {current}\n\n"
+            "/inspect · ពិនិត្យតាមជំហាន\n/history · ប្រវត្តិពិនិត្យ\n"
+            "/mode FAST | STANDARD | ADVANCED\n/language en · English\n/cancel · បោះបង់\n\n"
+            "យើងរក្សាទុកលេខសម្គាល់ ឈ្មោះ និងឈ្មោះអ្នកប្រើ Telegram ជាមួយការត្រួតពិនិត្យរបស់អ្នក។"
         )
-    await message.answer(
-        "Your Telegram ID, name and username are recorded with your inspections.\n"
-        "Send an image or original JPEG, WebP or PNG file. Add the purpose as a caption. Current mode: "
-        + mode
-        + "\n/inspect guided inspection · /language km\n/mode FAST | STANDARD | ADVANCED\n/history · /status · /cancel"
-    )
+    else:
+        text = (
+            f"Send an image or up to {policy.upload_limit} JPEG, PNG or WebP files.\n"
+            f"Current mode · {current}\n\n"
+            "/inspect · Guided inspection\n/history · Past inspections\n"
+            "/mode FAST | STANDARD | ADVANCED\n/language km · ភាសាខ្មែរ\n/cancel · Cancel setup\n\n"
+            "Your Telegram ID, name and username are recorded with your inspections."
+        )
+    await message.answer(text)
 
 
 @dp.message(Command("language"))
@@ -144,7 +199,11 @@ async def history(message: Message, owner: int, state: FSMContext):
             .order_by(Inspection.id.desc())
             .limit(10)
         )
-        text = "\n".join(i.ref() + " · " + status_text(i.status, data) for i in items)
+        permission = "✅ Cleared for use" if language(data) == "en" else "✅ អនុញ្ញាតឱ្យប្រើប្រាស់"
+        text = "\n".join(
+            i.ref() + " · " + (permission if cleared(db, i) else status_text(i.status, data))
+            for i in items
+        )
     await message.answer(text or phrase("empty", await state.get_data()))
 
 
@@ -193,12 +252,14 @@ async def scan(message: Message, owner: int, state: FSMContext, received_ms: int
             *sorted(albums.pop(key), key=lambda pair: pair[0].message_id)
         )
         files = [m.photo[-1] if m.photo else m.document for m in batch]
+        with Session() as db:
+            policy = settings(db)
         if (
-            len(files) > 12
+            len(files) > policy.upload_limit
             or any((f.file_size or 0) > 12582912 for f in files)
             or sum(f.file_size or 0 for f in files) > 60 * 1024**2
         ):
-            return await message.answer(phrase("limit", data))
+            return await message.answer(phrase("limit", data).format(limit=policy.upload_limit))
         gate = asyncio.Semaphore(3)
 
         async def download(f):
@@ -223,11 +284,7 @@ async def scan(message: Message, owner: int, state: FSMContext, received_ms: int
         for image in images:
             if isinstance(image, BaseException):
                 raise image
-        setting = data.get("mode")
-
-        if not setting:
-            with Session() as db:
-                setting = settings(db).default_mode
+        setting = data.get("mode") or policy.default_mode
 
         def create():
             with Session() as db:
@@ -246,6 +303,7 @@ async def scan(message: Message, owner: int, state: FSMContext, received_ms: int
                     vehicle=data.get("vehicle"),
                     source="telegram",
                     telegram_messages=[m.message_id for m in batch],
+                    telegram_bot_id=message.bot.id,
                     telegram_arrivals=arrivals,
                     confirmation=(message.bot.id, receipt.message_id) if receipt else None,
                     telegram_language=language(data),

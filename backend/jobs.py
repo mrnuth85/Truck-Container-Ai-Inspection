@@ -1,4 +1,5 @@
 from telegram_config import configuration
+import telegram_group
 from db import Export, storage, PushDelivery
 import asyncio
 import time
@@ -10,7 +11,7 @@ from telegram_results import (
 from db import TelegramConfirmation, TelegramTiming
 from celery import Celery
 from db import Session, Inspection, Photo, User, now, uid, env, audit
-from workflow import share
+import quick_view
 from pipeline import process, locked
 
 app = Celery("sv", broker=env["REDIS_URL"])
@@ -25,6 +26,7 @@ app.conf.update(
         "jobs.export_pdf": {"queue": "sv.exports"},
         "jobs.prepare_reply": {"queue": "sv.notifications"},
         "jobs.browser_alerts": {"queue": "sv.notifications"},
+        "jobs.group_send": {"queue": "sv.notifications"},
         "jobs.notify": {"queue": "sv.notifications"},
         "jobs.recover": {"queue": "sv.notifications"},
     },
@@ -51,7 +53,16 @@ def browser_alerts(inspection=None):
 
 
 @app.task
+def group_send(pid):
+    telegram_group.deliver(pid)
+
+
+@app.task
 def recover():
+    with Session() as db:
+        group_photos = telegram_group.pending(db)
+    for pid in group_photos:
+        group_send.delay(pid)
     with Session.begin() as db:
         for item in (
             db.query(Inspection)
@@ -172,17 +183,16 @@ def notify(id, run):
             timing = db.get(TelegramTiming, photo.id)
             if timing and timing.run != run:
                 timing = None
-            link = (
-                share(db, item)
-                if last
-                and env.get("TELEGRAM_PUBLIC_BASE_URL", "").startswith("https://")
-                else ""
-            )
             from telegram_actions import keyboard
 
             photo.reply_markup = keyboard(db, photo, run)
+            if photo.result and (viewer := quick_view.button(db, item, photo)):
+                if photo.reply_markup:
+                    photo.reply_markup["inline_keyboard"].extend(viewer["inline_keyboard"])
+                else:
+                    photo.reply_markup = viewer
             sending = time.time()
-            sent = deliver(token, user.telegram, photo, item.ref(), link)
+            sent = deliver(token, user.telegram, photo, item.ref(), "")
             sent_ms = time.time_ns() // 1_000_000
             if timing and sent == "sendPhoto":
                 # Both contents were accepted in the same sendPhoto request.

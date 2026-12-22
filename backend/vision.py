@@ -1,5 +1,7 @@
 from usage import reserve, tokens
 import asyncio
+import math
+from email.utils import parsedate_to_datetime
 import base64
 import io
 import json
@@ -272,14 +274,18 @@ def fast_prompt(language):
         "damage_type (short part + defect), severity (MINOR/MODERATE/MAJOR/CRITICAL/UNKNOWN), "
         "bounding_box ([left,top,width,height] normalized 0..1 if reliable, otherwise null), "
         "recommendation (one brief action), safety_warning only if needed. Tight boxes. "
-        "Include all visible damage, most urgent first. Include vehicle_identification with plate_number or container_number "
-        "only if legible, quality_issues and missing_views as brief string arrays if needed. "
-        f"Free text in {lang}. Keep keys, enums and codes unchanged. No URLs. Use UNKNOWN for uncertain part. Codes:\n"
+        "All damage, urgent first. vehicle_identification: plate_number or container_number "
+        "if legible. Optional quality_issues, missing_views: string arrays. "
+        f"Free text in {lang}. Keep keys/enums/codes. No URLs. Uncertain part=UNKNOWN. Codes:\n"
         + FAST_PARTS
     )
 
 
 KHMER_DEFECTS = {
+    "leak": ("បែកធ្លាយ", "សូមឱ្យជាងពិនិត្យកន្លែងបែកធ្លាយ។"),
+    "bulge": ("ប៉ោង", "សូមឱ្យជាងពិនិត្យកន្លែងប៉ោង។"),
+    "heavy_rust": ("ច្រេះខ្លាំង", "សូមឱ្យជាងពិនិត្យកម្រិតច្រេះ។"),
+    "bolt": ("ខ្ចៅខ្យងខូច", "សូមឱ្យជាងពិនិត្យខ្ចៅខ្យង។"),
     "broken": ("បាក់បែក", "សូមឱ្យជាងពិនិត្យផ្នែកដែលបាក់បែក។"),
     "tear": ("រហែក", "សូមឱ្យជាងពិនិត្យទីតាំងរហែកនិងផ្នែកជុំវិញ។"),
     "missing": ("បាត់ផ្នែក", "សូមផ្ទៀងផ្ទាត់ផ្នែកដែលបាត់ជាមួយជាង។"),
@@ -536,6 +542,42 @@ def refine_container(result, local):
         ]
 
 
+class GatewayResultError(ValueError):
+    """Only fixed diagnostic labels may be persisted as attempt outcomes."""
+
+
+def retry_after(headers):
+    value = headers.get("retry-after", "").strip()
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return max(1, int(value))
+    try:
+        return max(1, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 60
+
+
+async def cooldown(provider, seconds=None):
+    """Share the longest active 429 delay across album tasks and workers."""
+    if not provider.id or not env.get("REDIS_URL"):
+        return 0
+    key = f"sv:vision:cooldown:{provider.id}"
+    try:
+        async with Redis.from_url(
+            env["REDIS_URL"], socket_timeout=1, socket_connect_timeout=1
+        ) as cache:
+            if seconds:
+                await cache.eval(
+                    "if redis.call('PTTL',KEYS[1]) < tonumber(ARGV[1]) then "
+                    "redis.call('SET',KEYS[1],1,'PX',ARGV[1]) end return 1",
+                    1,
+                    key,
+                    seconds * 1000,
+                )
+            return max(0, await cache.pttl(key)) / 1000
+    except RedisError:
+        return 0
+
+
 async def read_completion(response):
     """Consume bounded SSE, accepting only complete output. Never publish partial boxes."""
     buffer, meta = bytearray(), {}
@@ -544,7 +586,7 @@ async def read_completion(response):
     async for chunk in response.aiter_bytes():
         received += len(chunk)
         if received > 2000000:
-            raise ValueError("Oversized response")
+            raise GatewayResultError("Oversized response")
         buffer.extend(chunk)
         if b"data: [DONE]" in buffer[-128:].splitlines():
             break
@@ -556,9 +598,11 @@ async def read_completion(response):
         if payload == b"[DONE]":
             finished = True
             break
+        if not payload:
+            continue
         item = json.loads(payload)
         if item.get("error"):
-            raise ValueError("Gateway stream failed")
+            raise GatewayResultError("Gateway stream failed")
         for key in ("usage", "service_tier"):
             if item.get(key):
                 meta[key] = item[key]
@@ -566,15 +610,18 @@ async def read_completion(response):
             if choice.get("index", 0) != 0:
                 continue
             if choice.get("finish_reason") not in (None, "stop"):
-                raise ValueError("Incomplete result")
+                raise GatewayResultError("Incomplete result")
             finished |= choice.get("finish_reason") == "stop"
-            content.append(choice.get("delta", {}).get("content") or "")
-    if not finished or not content:
-        raise ValueError("Truncated gateway stream")
+            message = choice.get("delta") or choice.get("message") or {}
+            content.append(message.get("content") or "")
+    if not finished or not any(content):
+        raise GatewayResultError("Truncated gateway stream")
     return dict(meta, choices=[dict(message=dict(content="".join(content)))])
 
 
-async def request(client, p, image, mode, review=False, language=None):
+async def request(
+    client, p, image, mode, review=False, language=None, *, buffered=False
+):
     check_url(p.endpoint, p.adapter)
     await reserve(p)
     compact = fast_gateway(p, mode)
@@ -618,13 +665,15 @@ async def request(client, p, image, mode, review=False, language=None):
                 "(under 35 characters), and recommendation as one specific concise next step (under 65 characters). "
                 "Write description and safety_warning in the same language. No URLs or markup."
             )
+    if language:
+        prompt += "\nCheck holes, leaks/tears, heavy rust, bulges, dents, breaks, damaged/loose/missing bolts or nuts."
     if review:
         prompt += " Independent second pass. Examine poorly visible edges and potential safety-critical defects carefully. Do not infer defects from missing evidence. Return the complete set of visible observations."
     headers, body, path = payload(p, image, prompt)
     if astra_fast(p, mode):
         body["service_tier"] = "priority"
     if local or detailed:
-        body["stream"] = True
+        body["stream"] = not buffered
     if local:
         body["reasoning_effort"] = "none"
     started = time.monotonic()
@@ -642,8 +691,14 @@ async def request(client, p, image, mode, review=False, language=None):
             async for chunk in response.aiter_bytes():
                 raw.extend(chunk)
                 if len(raw) > 2000000:
-                    raise ValueError("Oversized response")
+                    raise GatewayResultError("Oversized response")
             value = json.loads(raw)
+    if (local or detailed) and isinstance(value, dict):
+        if value.get("error"):
+            raise GatewayResultError("Gateway response error")
+        choices = value.get("choices")
+        if choices and choices[0].get("finish_reason") not in (None, "stop"):
+            raise GatewayResultError("Incomplete result")
     if astra_fast(p, mode) and isinstance(value, dict):
         metrics = gateway_metrics(value, response.headers)
         metrics["headers_ms"] = round((headers_at - started) * 1000)
@@ -694,9 +749,9 @@ async def detect(client, photo, mode, providers, bypass_cache=False, policy=None
                     p.mapping,
                     *(["priority"] if astra_fast(p, mode) else []),
                     (
-                        "telegram-km-parts-v3"
+                        "telegram-km-parts-v4"
                         if local_khmer(p, mode, language)
-                        else ("v1" if not language else "telegram-v2-" + language)
+                        else ("v1" if not language else "telegram-v3-" + language)
                     ),
                     parts,
                 ],
@@ -732,13 +787,35 @@ async def detect(client, photo, mode, providers, bypass_cache=False, policy=None
             image = await asyncio.to_thread(prepare, photo, mode)
         # A slow gateway should not consume three complete timeout windows.
         deadline = time.monotonic() + timeout if fast_gateway(p, mode) else None
+        # A manual rerun of a failed FAST upload uses a complete JSON response.
+        buffered = bypass_cache and local_khmer(p, mode, language)
         for retry in range(1 + min(3, retries)):
+            if deadline:
+                wait = await cooldown(p)
+                if wait and time.monotonic() + wait < deadline:
+                    await asyncio.sleep(wait)
+                    wait = await cooldown(p)
+                if wait:
+                    attempts.append(
+                        dict(
+                            photo=photo.id,
+                            provider=p.name,
+                            model=p.model,
+                            duration_ms=0,
+                            outcome="RateLimit",
+                            mode=mode,
+                        )
+                    )
+                    break
+            delay = 2**retry
             start = time.monotonic()
             result = None
             try:
                 result = await asyncio.wait_for(
                     (
-                        request(client, p, image, mode, language=language)
+                        request(
+                            client, p, image, mode, language=language, buffered=buffered
+                        )
                         if language
                         else request(client, p, image, mode)
                     ),
@@ -747,6 +824,17 @@ async def detect(client, photo, mode, providers, bypass_cache=False, policy=None
                 outcome = "ok"
             except httpx.HTTPStatusError as e:
                 outcome = "HTTP " + str(e.response.status_code)
+                if e.response.status_code == 429:
+                    delay = max(delay, retry_after(e.response.headers))
+                    if deadline:
+                        await cooldown(p, delay)
+            except (ValueError, KeyError, IndexError, TypeError) as e:
+                outcome = (
+                    str(e) if isinstance(e, GatewayResultError) else type(e).__name__
+                )
+                if local_khmer(p, mode, language):
+                    buffered = True
+                    delay = max(delay, 5)
             except Exception as e:
                 outcome = type(e).__name__
             attempts.append(
@@ -788,11 +876,13 @@ async def detect(client, photo, mode, providers, bypass_cache=False, policy=None
                 break
             if deadline and (
                 outcome in ("TimeoutError", "ReadTimeout")
-                or time.monotonic() + 2**retry >= deadline
+                or time.monotonic() + delay >= deadline
             ):
                 break
-            if retry < retries:
-                await asyncio.sleep(2**retry)
+            if retry < retries and delay < timeout:
+                await asyncio.sleep(delay)
+            else:
+                break
     return photo.id, None, attempts
 
 

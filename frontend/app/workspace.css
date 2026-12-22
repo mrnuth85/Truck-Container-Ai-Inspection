@@ -1176,3 +1176,21 @@ button[data-slot='switch'] span {
     animation: none;
   }
 }
+
+.tg .groupRelay { display: grid; gap: 18px; }
+.groupRelay .relayLive { color: var(--success); background: var(--positive); }
+.relayGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 32px; }
+.tg .relayGrid label { margin: 0; display: flex; align-items: center; gap: 7px; }
+.relayGrid small { display: block; color: var(--sub); }
+.relayInput, .relayOption { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.relayInput { margin-top: 10px; }
+.relayInput input { flex: 1 1 175px; min-width: 0; }
+.relayOption { justify-content: space-between; flex-wrap: nowrap; }
+.relayGrid small + .relayOption { margin-top: 18px; }
+.relayStats { display: grid; gap: 4px; padding: 12px 14px; background: var(--bg); border-radius: 12px; margin-top: 14px; overflow-wrap: anywhere; }
+.relayStats span { color: var(--sub); font-size: 13px; }
+.groupRelay .row { border-top: 1px solid var(--line); padding-top: 16px; overflow-wrap: anywhere; }
+@media (max-width: 920px) { .relayGrid { grid-template-columns: minmax(0, 1fr); } }
+.limitChoices { display:grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap:6px; margin:12px 0; }
+.limitChoices button[aria-pressed=true] { background:var(--accent); color:white; }
+.peekResults .driverClear, .driverClear[data-slot='alert'] { color:#065f46; background:#dcfce7; border:1px solid #86efac; padding:10px 12px; border-radius:10px; margin-top:12px; }

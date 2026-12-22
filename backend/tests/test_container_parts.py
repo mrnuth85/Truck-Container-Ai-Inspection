@@ -58,6 +58,7 @@ def test_streamed_container_result(monkeypatch):
     assert [d["side"] for d in result["damages"]] == ["REAR", "LEFT"]
     photo = SimpleNamespace(result=result, telegram_language="km")
     assert "ជើងទ្រដងចាក់សោ" in caption(photo, "TEST")
+    assert "ជើងទ្រដងចាក់សោ" in preview_findings(photo)["findings"][1]["part"]
     assert "ឆ្វេង" in preview_findings(photo)["findings"][0]["part"]
     assert result["damages"][1]["bounding_box"] is None
 

@@ -89,6 +89,14 @@ export default function Page() {
     [working, setWorking] = useState(false),
     [rev, setRev] = useState(0);
   const tr = (a: string, b: string) => (km ? b : a);
+  useEffect(() => {
+    if (!user || !(adding || create)) return;
+    let active = true;
+    api('me').then(me => {
+      if (active) setUser(prev => prev && ({ ...prev, upload_limit: me.upload_limit }));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [adding, create, user?.id]);
   const refresh = () => setRev((x) => x + 1);
   const admin = ['admin', 'administrator'].includes(user?.role);
   const liveAdmin = useLiveAdmin(admin);
@@ -109,6 +117,12 @@ export default function Page() {
     if (location.hash.startsWith('#reset=')) {
       setReset(location.hash.slice(7));
       history.replaceState(null, '', location.pathname);
+      return;
+    }
+    if (location.pathname === '/view' || location.pathname === '/view/') {
+      setShared(true);
+      tokens('', location.hash.startsWith('#view=') ? location.hash.slice(6) : '');
+      setDetail({ ...(await api('public/inspection')), quick: true });
       return;
     }
     const token = location.hash.startsWith('#share=') ? location.hash.slice(7) : '';
@@ -319,7 +333,9 @@ export default function Page() {
         {defaultTitle}
         {brand}
         {alert}
-        {detail && <Report item={detail} run={run} refresh={refresh} />}
+        {detail?.quick ? (
+          <InspectionPhoto item={detail} km={km} />
+        ) : detail && <Report item={detail} run={run} refresh={refresh} />}
       </main>
     );
   if (!user)
@@ -477,6 +493,10 @@ export default function Page() {
                 e.preventDefault();
                 const form = e.currentTarget;
                 const f = new FormData(form);
+                if (f.getAll('files').length > user.upload_limit) {
+                  setError(tr('Maximum photos per inspection', 'ចំនួនរូបថតអតិបរមា') + ' · ' + user.upload_limit);
+                  return;
+                }
                 form.dataset.request ||= crypto.randomUUID();
                 const key = form.dataset.request;
                 if (id) f.set('existing', String(id));
@@ -502,8 +522,8 @@ export default function Page() {
               <Label className="wide uploadArea">
                 <UploadCloud size={26} />
                 <strong>{tr('Inspection photos', 'រូបថតត្រួតពិនិត្យ')}</strong>
-                <small>JPEG · PNG · WebP · 12 MB {tr('per photo', 'ក្នុងមួយរូប')}</small>
-                <Input type="file" multiple name="files" accept="image/jpeg,image/png,image/webp" required />
+                <small>JPEG · PNG · WebP · {tr('Photo limit', 'ចំនួនរូបថត')} {user.upload_limit} · 12 MB {tr('per photo', 'ក្នុងមួយរូប')}</small>
+                <Input type="file" multiple={user.upload_limit !== 1} name="files" accept="image/jpeg,image/png,image/webp" required />
               </Label>
               <div className="row">
                 <Button variant="default" disabled={working} className="primary">

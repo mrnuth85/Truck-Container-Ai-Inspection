@@ -21,9 +21,9 @@ import { Row, api } from './api';
 
 export default function InspectionPhoto({ item, km }: { item: Row; km: boolean }) {
   const ids: string[] = item.photo_ids || [];
-  const [index, setIndex] = useState(0);
+  const [index, setIndex] = useState(item.quick ? Math.max(0, ids.indexOf(item.selected)) : 0);
   const [failed, setFailed] = useState(false);
-  const [visible, setVisible] = useState(false);
+  const [visible, setVisible] = useState(!!item.quick);
 
   const dialog = useRef<HTMLDialogElement>(null);
   const frame = useRef<HTMLDivElement>(null);
@@ -83,7 +83,9 @@ export default function InspectionPhoto({ item, km }: { item: Row; km: boolean }
     );
   return (
     <>
-      <Button
+      {item.quick ? (
+        <Button onClick={() => setVisible(true)}><Scan size={17} />{item.ref} · {km ? 'មើលលទ្ធផលពេញ' : 'Quick View'}</Button>
+      ) : <Button
         className="thumb"
         aria-label={title}
         title={title}
@@ -104,7 +106,7 @@ export default function InspectionPhoto({ item, km }: { item: Row; km: boolean }
           />
         )}
         {ids.length > 1 && <span>+{ids.length - 1}</span>}
-      </Button>
+      </Button>}
       {visible && (
         <Card asChild>
           <dialog
@@ -133,7 +135,7 @@ export default function InspectionPhoto({ item, km }: { item: Row; km: boolean }
                 <div>
                   <strong>{item.ref}</strong>
                   <small dir="auto">
-                    {item.telegram_submitter?.name ||
+                    {item.quick ? (km ? 'មើលបានតែប៉ុណ្ណោះ' : 'Read only') : item.telegram_submitter?.name ||
                       (item.telegram_submitter?.username && '@' + item.telegram_submitter.username) ||
                       item.purpose}
                   </small>
@@ -309,6 +311,17 @@ export function TelegramTiming({ delivery: d, km }: { delivery: Row; km: boolean
             ? 'ពេលពីបូតទទួលរូប រហូតដល់ Telegram ទទួលរូបភាព លទ្ធផល និងការណែនាំសម្រាប់អ្នកបើកបរក្នុងសារតែមួយ។'
             : 'From bot receipt to Telegram accepting the annotated image, findings and driver guidance in one message.'}
         </small>
+        {d.group && (
+          <dl>
+            {d.group.forward_ms != null && <>
+              <dt>{km ? 'បញ្ជូនទៅក្រុម' : 'Group forward'}</dt>
+              <dd>{seconds(d.group.forward_ms)}</dd>
+            </>}
+            <dt>{km ? 'ជូនដំណឹងក្រុម' : 'Group alert'}</dt>
+            <dd>{d.group.pending && d.group.alert_ms == null ? '…' : seconds(d.group.alert_ms)}</dd>
+          </dl>
+        )}
+        {d.group?.error && <small role="alert">{d.group.error}</small>}
         {d.accepted_ms != null && (
           <small>
             {km ? 'ពេលទទួលសារ' : 'Accepted'} · {new Date(d.accepted_ms).toISOString()}
@@ -360,7 +373,7 @@ function PhotoView({
   item: Row;
   km: boolean;
 }) {
-  const path = `inspections/${item.id}/photos/${pid}/preview`;
+  const path = item.quick ? 'public/inspection/photos/' + pid : `inspections/${item.id}/photos/${pid}/preview`;
   const [data, setData] = useState<Row>();
   const [showAll, setShowAll] = useState(false);
   const [spaceHeld, setSpaceHeld] = useState(false);
@@ -414,7 +427,8 @@ function PhotoView({
         setData((previous) =>
           previous?.analyzed && result.analyzed ? { ...previous, delivery: result.delivery } : result,
         );
-        if (result.delivery?.pending) timer = window.setTimeout(refresh, 2000);
+        if (result.pending || result.delivery?.pending || result.delivery?.group?.pending)
+          timer = window.setTimeout(refresh, 2000);
       } catch {
         if (active) setData((previous) => previous || { error: true });
       }
@@ -427,9 +441,33 @@ function PhotoView({
   }, [path]);
   const findings: Row[] = data?.findings || [];
   const located = findings.some((d) => d.located);
+  const [images, setImages] = useState<{ original?: string; annotated?: string }>({});
+  useEffect(() => {
+    if (!item.quick) return;
+    let active = true;
+    const urls: string[] = [];
+    async function load(kind: 'original' | 'annotated') {
+      try {
+        const blob = await api(path + '?image=' + kind);
+        if (!active) return;
+        const url = URL.createObjectURL(blob);
+        urls.push(url);
+        setImages(previous => ({ ...previous, [kind]: url }));
+      } catch {
+        if (active) kind === 'original' ? setMissing(true) : setAnnotationError(true);
+      }
+    }
+    setImages({});
+    void load('original');
+    if (located) void load('annotated');
+    return () => {
+      active = false;
+      urls.forEach(url => URL.revokeObjectURL(url));
+    };
+  }, [item.quick, path, located]);
   const { mode, src, targets } = previewLayers(
-    '/api/photos/' + pid,
-    '/api/' + path + '?image=true',
+    item.quick ? images.original || '' : '/api/photos/' + pid,
+    item.quick ? images.annotated || '' : '/api/' + path + '?image=true',
     findings,
     selected,
     holding || original || annotationError,
@@ -540,7 +578,7 @@ function PhotoView({
             </Button>
           </div>
         )}
-        {!data ? (
+        {!data || (item.quick && !src && !missing) ? (
           <span>{km ? 'កំពុងផ្ទុក…' : 'Loading…'}</span>
         ) : missing && mode !== 'all' ? (
           <span role="alert">{km ? 'មិនអាចបង្ហាញរូបថត' : 'Unable to display this photo.'}</span>
@@ -586,7 +624,7 @@ function PhotoView({
         ) : (
           <>
             {data.driver_advice && (
-              <p className="peekWarning" lang="km" style={{ whiteSpace: 'pre-line' }}>
+              <p className={data.driver_advice.startsWith('✅') ? 'driverClear' : 'peekWarning'} lang="km" style={{ whiteSpace: 'pre-line' }}>
                 {data.driver_advice}
               </p>
             )}
@@ -603,7 +641,7 @@ function PhotoView({
                   onClick={() => focusFinding(d)}
                 >
                   <b style={{ backgroundColor: d.color }}>
-                    {d.number} · {d.level}
+                    <span aria-hidden="true">{d.icon}</span> {d.number} · {d.level}
                   </b>
                   {!d.box ? <small>ទីតាំងមិនច្បាស់</small> : <Scan size={18} aria-hidden="true" />}
                   <strong>

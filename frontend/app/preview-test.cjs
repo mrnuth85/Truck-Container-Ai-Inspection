@@ -210,3 +210,23 @@ assert.match(render(SignIn,{km:true,dark:true,working:false}),/ចងចាំ�
 assert.equal(remainingTime(83),'1:23')
 assert.equal(remainingTime(300),'5:00')
 console.log('Bilingual login, default session and retry timer passed')
+const GroupSettings=require('./telegram-group').default
+const group={chat:'-1234',title:'Fleet',enabled:true,alerts:true,forwarded:3,flagged:1,errors:0,focus:[]}
+const groupHTML=render(GroupSettings,{group,km:false,connected:true})
+for(const value of ['Fleet','Results on','-1234','Send annotated results only','1 result sent','Every completed Telegram photo result','Check access','Save group'])assert.ok(groupHTML.includes(value))
+assert.match(render(GroupSettings,{group,km:true,connected:false}),/បានផ្អាក/)
+console.log('Telegram group controls passed')
+const quickMarkup=render(require('./inspection-photo').default,{item:{quick:true,ref:'INS/test',photo_ids:['a','b'],selected:'b'},km:false})
+assert.match(quickMarkup,/Quick View/)
+assert.match(quickMarkup,/Read only/)
+assert.match(quickMarkup,/2 \/ 2/)
+assert.doesNotMatch(quickMarkup,/api\/photos|Share|Revoke|Approve|Retry/)
+console.log('Public inspection opens the requested album photo without admin tools')
+const UploadLimit = require('./upload-limit').default
+const limits = render(UploadLimit, {limit: 5, km: false})
+assert.match(limits, /System settings · Upload limit/)
+assert.equal((limits.match(/aria-pressed=/g)||[]).length,5)
+assert.match(limits,/aria-pressed="true"[^>]*>5</)
+assert.match(render(UploadLimit,{limit:12,km:true}),/value="12"/)
+assert.match(render(Report,{item:{...item,driver_cleared:true,status:"APPROVED"},user}),/✅ Inspector cleared/)
+console.log('Admin upload presets, custom value and driver clearance passed')

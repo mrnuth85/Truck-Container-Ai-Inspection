@@ -13,6 +13,10 @@ import { Progress } from '../components/ui/progress';
 import { Pdf, Repair, Diagram } from './operations';
 import { useState, useEffect, useRef, PointerEvent } from 'react';
 import { api, Row, Run, label, date, busy, fields } from './api';
+const severityIcons: Record<string, string> = {
+  CRITICAL: '🛑', MAJOR: '🔶', MODERATE: '🟡', MINOR: '🔵', UNKNOWN: '◻️',
+};
+
 export function Evidence({
   photo,
   editor,
@@ -145,7 +149,7 @@ export function Evidence({
               <p>{r.quality_issues?.join(' · ')}</p>
               {r.review_candidates?.map((d: Row, i: number) => (
                 <p key={i} className="warning">
-                  Second assessment · {label(d.component_code)} · {d.severity} · {d.description}
+                  Second assessment · {label(d.component_code)} · {severityIcons[d.severity]} {d.severity} · {d.description}
                 </p>
               ))}
               {!!r.missing_views?.length && <p>Additional views requested · {r.missing_views.join(', ')}</p>}
@@ -159,7 +163,7 @@ export function Evidence({
               <strong>
                 {i + 1}. {label(d.component_code)}
               </strong>{' '}
-              <Badge className={'tag ' + d.severity}>{d.severity}</Badge>
+              <Badge className={'tag ' + d.severity}>{severityIcons[d.severity]} {d.severity}</Badge>
               {editor ? (
                 <>
                   <Label>
@@ -348,6 +352,7 @@ export default function Report({
         <h1>{item.ref}</h1>
         <Badge className={'tag ' + s}>{label(s)}</Badge>
       </div>
+      {item.driver_cleared && <Alert className="driverClear">✅ Inspector cleared this container for driver use.</Alert>}
       <div className="row reportMeta">
         <strong>
           {item.number && item.number + ' · '}
@@ -379,7 +384,7 @@ export default function Report({
           >
             {item.previous.findings.map((d: Row, i: number) => (
               <p key={i}>
-                {label(d.component_code)} · {d.damage_type} · {d.severity} · {d.description}
+                {label(d.component_code)} · {d.damage_type} · {severityIcons[d.severity]} {d.severity} · {d.description}
               </p>
             ))}
           </Disclosure>
@@ -476,6 +481,7 @@ export default function Report({
                   currency: item.repair?.currency || values.currency,
                   cost_cents: Math.round(Number(values.cost || 0) * 100),
                   status: action,
+                  clear_driver: action === "APPROVED" && values.clear_driver === "on",
                 });
                 setAction('');
                 refresh();
@@ -486,6 +492,12 @@ export default function Report({
               {action === 'SUBMITTED' ? 'Reanalysis replaces the current findings.' : label(action)} · Notes
               <Textarea name="note" defaultValue={item.repair?.notes} />
             </Label>
+            {action === 'APPROVED' && item.kind === 'CONTAINER' && (
+              <Label className="wide row">
+                <input type="checkbox" name="clear_driver" />
+                I inspected this container in person and authorize the driver to use it.
+              </Label>
+            )}
             {action.startsWith('REPAIR_') && (
               <>
                 <Label>

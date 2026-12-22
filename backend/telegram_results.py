@@ -1,6 +1,7 @@
 """Render a private reply without changing the stored evidence."""
 
 from functools import lru_cache
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import re
@@ -17,10 +18,19 @@ from pdf_export import font
 # Severity order also controls which findings appear first in a short caption.
 LEVELS = {
     "CRITICAL": ("បន្ទាន់", "#a60c39"),
-    "MAJOR": ("ធ្ងន់", "#d33721"),
+    "MAJOR": ("ធ្ងន់ធ្ងរ", "#d33721"),
     "MODERATE": ("មធ្យម", "#b15900"),
     "MINOR": ("ស្រាល", "#007765"),
     "UNKNOWN": ("មិនច្បាស់", "#4a5b75"),
+}
+
+
+ICONS = {
+    "CRITICAL": "🛑",
+    "MAJOR": "🔶",
+    "MODERATE": "🟡",
+    "MINOR": "🔵",
+    "UNKNOWN": "◻️",
 }
 
 
@@ -81,7 +91,7 @@ def part_label(finding, km=True):
     return name
 
 
-def preview_findings(photo):
+def preview_findings(photo, *, authorized=False):
     items = findings(photo)
     rows = []
     for n, d in enumerate(items, 1):
@@ -100,6 +110,7 @@ def preview_findings(photo):
             dict(
                 number=number(n, True),
                 level=level,
+                icon=ICONS[d["severity"]],
                 color=color,
                 label=label,
                 part=part_label(d),
@@ -118,7 +129,7 @@ def preview_findings(photo):
     extra = result.get("review_candidates", [])
     return dict(
         analyzed=bool(result),
-        driver_advice=advice([result]),
+        driver_advice=advice([result], authorized=authorized),
         findings=rows,
         urgent=any(
             d["severity"] == "CRITICAL" or d.get("safety_warning")
@@ -128,11 +139,26 @@ def preview_findings(photo):
     )
 
 
-def caption(photo, ref, link=""):
+def caption(photo, ref, link="", *, sender=None, submitted_at=None):
     km = photo.telegram_language != "en"
     items = findings(photo)
+    # Keep box numbers aligned with the full image and Quick View.
+    # Keep safety warnings visible even if lower-severity rows would fill the caption.
+    points = sorted(
+        enumerate(items, 1),
+        key=lambda pair: not (
+            pair[1]["severity"] in ("CRITICAL", "MAJOR") or pair[1].get("safety_warning")
+        ),
+    )
     # Reserve the full driver instruction before fitting individual findings.
-    lines = [f"AI · {ref}", advice([photo.result], km), ""]
+    lines = [f"AI · {ref}"]
+    if sender:
+        label = "អ្នកផ្ញើ" if km else "Sender"
+        lines.append(f"👤 {label} · {sender}")
+    if sender and submitted_at is not None:
+        local = datetime.fromtimestamp(submitted_at, timezone(timedelta(hours=7)))
+        lines.append(local.strftime("🕒 %a, %b %d %I:%M %p"))
+    lines.extend([advice([photo.result], km), ""])
     if not photo.result:
         lines.append(
             "វិភាគមិនបាន។ សូមផ្ញើរូបច្បាស់ម្ដងទៀត។"
@@ -140,13 +166,9 @@ def caption(photo, ref, link=""):
             else "Analysis failed. Please resend a clear photo."
         )
     elif not items:
-        lines.append(
-            "មិនឃើញការខូចខាតច្បាស់ក្នុងរូបនេះ។"
-            if km
-            else "No clear damage detected in this photo."
-        )
+        lines.pop()  # The driver assessment already describes the result.
     else:
-        for n, d in enumerate(items, 1):
+        for index, (n, d) in enumerate(points):
             level = LEVELS[d["severity"]][0] if km else d["severity"].title()
             label = d.get("damage_type")
             if not localized(label, km):
@@ -165,9 +187,14 @@ def caption(photo, ref, link=""):
                 )
             part = part_label(d, km)
             prefix = part + " · " if part else ""
-            line = f"{number(n, km)}. {prefix}{short(label, 40)} · {level}{position}\n   → {short(action, 80)}"
-            if n > 5 or len(("\n".join(lines + [line])).encode("utf-16-le")) > 1960:
-                remaining = len(items) - n + 1
+            icon = ICONS[d["severity"]]
+            warning = " ⚠️" if d.get("safety_warning") else ""
+            line = f"{icon} {number(n, km)}. {prefix}{short(label, 40)} · {level}{position}{warning}\n   → {short(action, 80)}"
+            if (
+                index >= 5
+                or len(("\n".join(lines + [line])).encode("utf-16-le")) > 1960
+            ):
+                remaining = len(points) - index
                 lines.append(
                     f"នៅសល់ {number(remaining, km)} ចំណុចទៀត។"
                     if km
@@ -234,6 +261,24 @@ def annotated(photo, *, khmer=None, telegram_padding=True):
                 (a + size // 2 - x0, b + size // 4 - y0),
             )
         )
+    # If no box is reliable, keep the entire image and explicitly label the uncertainty.
+    if telegram_padding and not labels and findings(photo):
+        text = "ទីតាំងមិនច្បាស់" if km and features.check("raqm") else "Location uncertain"
+        face = font(size, not text.isascii())
+        x0, y0, x1, y1 = draw.textbbox((0, 0), text, font=face)
+        panel = Image.new(
+            "RGB",
+            (max(image.width, x1 - x0 + size), image.height + y1 - y0 + size),
+            "#17232c",
+        )
+        panel.paste(image, ((panel.width - image.width) // 2, 0))
+        ImageDraw.Draw(panel).text(
+            (size // 2 - x0, image.height + size // 2 - y0),
+            text,
+            font=face,
+            fill="white",
+        )
+        image = panel
     for rect, color, text, face, point in labels:
         draw.rounded_rectangle(rect, radius=width, fill=color)
         draw.text(point, text, font=face, fill="white")

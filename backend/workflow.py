@@ -1,3 +1,4 @@
+from driver_advice import cleared
 from comparison import valid_container
 import json
 from db import Submission, TelegramConfirmation, TelegramTiming, container_parts
@@ -166,6 +167,7 @@ def submit(
     item=None,
     request_key=None,
     telegram_messages=None,
+    telegram_bot_id=None,
     confirmation=None,
     telegram_language="km",
     telegram_arrivals=None,
@@ -176,8 +178,9 @@ def submit(
         require(not vehicle or user.role in EDITORS)
     else:
         require(user.role in EDITORS)
+    limit = settings(db).upload_limit
     require(
-        mode in MODES and 1 <= len(images) <= 12 and len(purpose) <= 180,
+        mode in MODES and 1 <= len(images) <= limit and len(purpose) <= 180,
         "Invalid mode, purpose or image count",
         422,
     )
@@ -239,6 +242,15 @@ def submit(
     seen = {p.sha for p in photos}
     paths = []
     arrivals = {}
+    forwards = []
+    if source == "telegram" and telegram_bot_id:
+        from db import GroupDelivery, TelegramGroup
+
+        group = db.get(TelegramGroup, 1)
+        if not group or not group.enabled or group.bot != telegram_bot_id:
+            group = None
+    else:
+        group = None
     try:
         storage.mkdir(exist_ok=True, parents=True)
         for index, data in enumerate(images):
@@ -246,7 +258,7 @@ def submit(
             if sha in seen:
                 continue
             seen.add(sha)
-            require(len(seen) <= 12, "Up to 12 unique photos", 422)
+            require(len(seen) <= limit, f"Up to {limit} unique photos per inspection", 422)
             mime, w, h = validate(data)
             photo = Photo(
                 id=uid(),
@@ -263,6 +275,8 @@ def submit(
                     arrivals[photo.id] = telegram_arrivals[index]
                 if telegram_messages:
                     photo.telegram_message_id = telegram_messages[index]
+                    if group:
+                        forwards.append(photo.id)
             path = storage / photo.id
             with path.open("xb") as f:
                 paths.append(path)
@@ -272,6 +286,8 @@ def submit(
         queue(db, item, user)
         if bypass_cache:
             item.bypass_cache = True
+        for pid in forwards:
+            db.add(GroupDelivery(photo=pid, revision=group.revision, sender=int(user.telegram)))
         for photo_id, received in arrivals.items():
             db.add(TelegramTiming(photo=photo_id, run=item.run, received_ms=received))
         sender = user.email
@@ -335,6 +351,7 @@ def summary(db, item):
 
 def report(db, item, shared=False):
     data = summary(db, item)
+    data["driver_cleared"] = cleared(db, item)
     photos = db.query(Photo).filter_by(inspection=item.id).all()
     data["photos"] = [
         public(

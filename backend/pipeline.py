@@ -2,9 +2,10 @@ from routing import route, settings
 import asyncio
 import time
 import httpx
-from db import Session, Photo, Inspection, Attempt, now
+from db import Session, Photo, Inspection, Attempt, GroupDelivery, now
 from workflow import move
 from vision import detect
+import telegram_group
 
 
 def locked(db, id, run):
@@ -22,6 +23,16 @@ async def process(id, run):
         policy = settings(db)
         providers = route(db, mode, policy)
         photos = db.query(Photo).filter_by(inspection=id).all()
+        group_photos = (
+            {
+                pid
+                for (pid,) in db.query(GroupDelivery.photo)
+                .join(Photo)
+                .filter(Photo.inspection == id, GroupDelivery.due.isnot(None))
+            }
+            if item.source == "telegram"
+            else set()
+        )
         if not providers:
             item.error = (
                 "Check vision provider configuration or availability for " + mode
@@ -74,6 +85,7 @@ async def process(id, run):
                     if successes == 1:
                         move(db, item, "AI_PRELIMINARY_COMPLETED")
                 else:
+                    group_photos.discard(pid)
                     photo.error = (
                         attempts[-1]["outcome"]
                         if attempts
@@ -94,8 +106,10 @@ async def process(id, run):
             (
                 "AI_COMPLETED"
                 if successes == len(photos)
-                else "PARTIAL"
-                if successes
-                else "FAILED"
+                else "PARTIAL" if successes else "FAILED"
             ),
         )
+    # Publish only after the complete album and final status have committed.
+    if item.status in telegram_group.RESULT_STATUSES:
+        for pid in group_photos:
+            telegram_group.schedule(pid)
