@@ -2932,3 +2932,64 @@ def test_unsaved_model_probe(client, monkeypatch):
     assert bad.status_code == 422 and "secret" not in bad.text
     assert [p["model"] for p in client.get("/api/providers").json()] == ["original"]
     assert client.post("/api/providers/test-model",json=dict(draft,adapter="Fake")).status_code == 422
+
+
+def test_admin_delete_selected(client):
+    from db import (Photo, Repair, RepairImage, Event, Share, Export, Attempt, GroupDelivery,
+                    TelegramTiming, VisionWait, Revision, Notice, storage, now)
+    path = "/api/inspections/delete-selected"
+    first, second, keep = [upload(client) for _ in range(3)]
+    with Session.begin() as db:
+        photo = db.query(Photo).filter_by(inspection=first).one()
+        pid = photo.id
+        other = db.query(Photo).filter_by(inspection=keep).one().id
+        repair = Repair(inspection=first)
+        db.add(repair)
+        db.flush()
+        image = RepairImage(repair=repair.id, owner=1)
+        job = Export(inspection=first, owner=1, status="ready")
+        db.add_all([image, job, Attempt(photo=pid, outcome="ok"),
+                    Revision(photo=pid, actor=1), Share(id="example", inspection=first, expires=now()+100),
+                    GroupDelivery(photo=pid, revision="rev", sender=1),
+                    TelegramTiming(photo=pid, run="r", received_ms=10),
+                    VisionWait(photo=pid, route="test", due=now()+500, used=1)])
+        db.flush()
+        files = [storage / image.id, storage / (job.id + ".pdf")]
+        for f in files:
+            f.write_bytes(b"fixture")
+    response = client.post(path, json={"ids":[first, second, first]})
+    assert response.json() == {"deleted":2, "cleanup_failed":0}
+    assert all(not f.exists() for f in [*files, storage / pid])
+    assert (storage / other).exists()
+    assert [i["id"] for i in client.get("/api/inspections").json()["items"]] == [keep]
+    assert [i["id"] for i in client.get("/api/admin/monitor").json()["items"]] == [keep]
+    assert client.get(f"/api/inspections/{first}").status_code == 404
+    with Session() as db:
+        for model in (Repair, RepairImage, Export, Share, GroupDelivery, VisionWait,
+                      Revision, Attempt, TelegramTiming):
+            assert db.query(model).count() == 0
+        assert db.query(Notice).filter(Notice.inspection.in_([first,second])).count() == 0
+        assert db.query(Event).filter_by(action="Deleted inspection", actor=1).count() == 2
+
+
+def test_delete_selection_guardrails(client):
+    from db import Photo, storage, Export
+    path = "/api/inspections/delete-selected"
+    a, b = upload(client), upload(client)
+    with Session.begin() as db:
+        db.add(User(role="inspector", email="inspector@example.org",
+                    password=passwords.hash("test-only-long")))
+        pid = db.query(Photo).filter_by(inspection=a).one().id
+    assert sign("inspector").post(path, json={"ids":[a]}).status_code == 403
+    assert client.post(path, json={"ids":[a]}, headers={"x-csrf":"bad"}).status_code == 403
+    for ids in ([], [True], [0], [a]*51):
+        assert client.post(path, json={"ids":ids}).status_code == 422
+    assert client.post(path, json={"ids":[a,999999]}).status_code == 409
+    with Session.begin() as db:
+        db.get(Inspection,b).status="AI_PROCESSING"
+    assert client.post(path, json={"ids":[a,b]}).status_code == 409
+    with Session.begin() as db:
+        db.get(Inspection,b).status="AI_COMPLETED"
+        db.add(Export(inspection=b,owner=1,status="processing"))
+    assert client.post(path, json={"ids":[a,b]}).status_code == 409
+    assert (storage / pid).exists() and client.get("/api/inspections").json()["total"] == 2

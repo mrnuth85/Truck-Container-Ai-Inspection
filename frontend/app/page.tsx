@@ -1,4 +1,5 @@
 'use client';
+import { useInspectionSelection } from './inspection-selection';
 import { SignIn } from './sign-in';
 import { Menu, PanelLeft, ChevronRight, UploadCloud } from 'lucide-react';
 import { Sheet, SheetContent, SheetTrigger, SheetTitle, SheetDescription } from '../components/ui/sheet';
@@ -99,6 +100,8 @@ export default function Page() {
   }, [adding, create, user?.id]);
   const refresh = () => setRev((x) => x + 1);
   const admin = ['admin', 'administrator'].includes(user?.role);
+  const selection = useInspectionSelection(admin ? list.items : [],
+    JSON.stringify([user?.id, tab, id, create, page, query, status]), km, refresh);
   const liveAdmin = useLiveAdmin(admin);
   const listRevision = tab === 'inspections' && !id ? liveAdmin.revision : 0;
   const edit = admin || ['inspector', 'supervisor', 'driver'].includes(user?.role);
@@ -173,6 +176,7 @@ export default function Page() {
           );
           if (live) {
             if (id) setDetail(result);
+            else if (!result.items.length && page > 1) setPage(Math.max(1, Math.ceil(result.total / 20)));
             else setList(result);
           }
         } else {
@@ -626,6 +630,7 @@ export default function Page() {
                     </NativeSelect>
                   </div>
                 </div>
+                {admin && selection.toolbar}
                 <div className="scroll">
                   <Table>
                     <TableHeader>
@@ -640,15 +645,20 @@ export default function Page() {
                           tr('Status', 'ស្ថានភាព'),
                           '',
                         ].map((x) => (
-                          <TableHead key={x}>{x}</TableHead>
+                          <TableHead key={x}>{admin && x === tr('Photo', 'រូបថត') ? (
+                            <span className="selectPhoto">{selection.header}{x}</span>
+                          ) : x}</TableHead>
                         ))}
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {list.items.map((i: Row) => (
-                        <TableRow key={i.id}>
+                        <TableRow key={i.id} data-selected={admin && selection.selected(i)}>
                           <TableCell>
-                            <InspectionPhoto item={i} km={km} />
+                            <div className="selectPhoto">
+                              {admin && selection.checkbox(i)}
+                              <InspectionPhoto item={i} km={km} />
+                            </div>
                           </TableCell>
                           <TableCell>
                             <Button asChild variant="link">

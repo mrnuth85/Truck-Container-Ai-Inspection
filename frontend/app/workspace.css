@@ -1208,3 +1208,38 @@ button[data-slot='switch'] span {
 .modelPicker .modelTest { padding: 10px 12px; border-radius: 8px; overflow-wrap: anywhere; }
 .modelPicker .modelTest[role=status] { color: #075f57; background: #dff5ee; }
 .modelPicker .modelTest[role=alert] { background: #ffebe7; }
+
+.selectionBar, .selectPhoto, .selectionBar .selectVisible {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.selectionBar {
+  border-top: 1px solid var(--line);
+  padding: 10px 20px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.selectionBar .selectVisible { cursor: pointer; margin: 0; }
+.selectionBar button[data-slot='button'] { margin-left: auto; }
+.selectionBar button[data-slot='button']:not(:disabled),
+button[data-slot='alert-dialog-action'] { background: #bd273c; color: white; }
+button.inspectionCheck[data-state='indeterminate'] { background: var(--accent); color: white; }
+button.inspectionCheck[data-state='indeterminate'] svg { display: none; }
+button.inspectionCheck[data-state='indeterminate']::before { content: ''; background: white; width: 10px; height: 2px; }
+button.inspectionCheck { flex-shrink: 0; }
+.deleteReferences { overflow: auto; max-height: 24vh; font-size: 13px; overflow-wrap: anywhere; color: var(--sub); }
+.inspectionList tr[data-selected='true'], .liveRow[data-selected='true'] { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+@media (min-width: 681px) {
+  .inspectionList .selectionBar .selectVisible { display: none; }
+}
+@media (min-width: 761px) {
+  .liveFeed .liveRow { grid-template-columns: 110px minmax(96px, 1fr) minmax(124px, .7fr) 94px 138px 42px; }
+}
+@media (max-width: 760px) {
+  .liveRow .selectPhoto { grid-area: 1/1/3/2; flex-direction: column; align-items: flex-start; gap: 6px; }
+  .selectionBar { padding: 10px 14px; gap: 8px; }
+}
+@media (max-width: 680px) {
+  .inspectionList .selectPhoto { flex-direction: column; align-items: flex-start; gap: 6px; }
+}

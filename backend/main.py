@@ -1,4 +1,5 @@
 import driver_advice
+from inspection_delete import Selection, delete_selected
 from model_catalog import CatalogRequest, ModelTest, catalog_key, load_models
 from vision import cooldown, GatewayThrottle, retry_after
 import sign_in
@@ -406,6 +407,11 @@ def save_vehicle(data: Asset, id: int | None = None, user=ADMIN, db=DB):
     audit(db, user, "Vehicle saved", note=v.number)
     db.commit()
     return public(v)
+
+
+@app.post("/api/inspections/delete-selected")
+def remove_inspections(data: Selection, user=ADMIN, db=DB):
+    return delete_selected(db, user, data)
 
 
 @app.get("/api/inspections")
