@@ -2,13 +2,13 @@
 
 Inspect vehicle photos from a browser or Telegram, review annotated damage and Khmer or English findings, and export inspection reports. This guide runs the application locally with Docker and **reuses your existing MySQL and Redis containers**.
 
-[Install](#1-prepare-docker) · [Database and Redis](#2-choose-your-database-setup) · [First login](#3-start-and-verify) · [AI providers](#4-configure-a-vision-provider) · [Telegram](#5-connect-the-telegram-bot) · [Troubleshooting](#troubleshooting)
+[Deploy on a VPS using port 8087](docs/vps-8087.md) · [Local install](#1-prepare-docker) · [Database and Redis](#2-choose-your-database-setup) · [First login](#3-start-and-verify) · [AI providers](#4-configure-a-vision-provider) · [Telegram](#5-connect-the-telegram-bot) · [Troubleshooting](#troubleshooting)
 
 > **Already installed?** Start Docker and double-click `Start.command` on macOS. Keep your existing `.env`. Open [localhost:8087](http://localhost:8087) after verification finishes.
 
 ## 1. Prepare Docker
 
-Use Docker Desktop on macOS or Docker Engine with Compose v2.24+ on Linux. The terminal scripts use a POSIX shell, Bash, curl and lsof. Docker builds the Python backend and Node frontend. The first build needs internet access. Use a GitHub account with read access to this private repository.
+Use Docker Desktop on macOS or Docker Engine with Compose v2.24+ on Linux. The terminal scripts use a POSIX shell, Bash, curl and lsof. Docker builds the Python backend and Node frontend. The first build needs internet access. Install Git to clone the repository.
 
 ```sh
 git clone https://github.com/mrtimdev/sv-ai-damage-inspector.git
