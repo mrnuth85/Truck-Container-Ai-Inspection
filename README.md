@@ -264,6 +264,14 @@ The same-origin WebSocket at `/api/admin/live` checks the current session and co
 
 - Add users in Users. The first admin has full access. Administrators manage non-admin users. Inspectors and drivers see their own inspections. Supervisors, technicians and viewers see records within their department. The empty department is a shared group. Set department names before granting access.
 
+### Trash and recovery
+
+Admins can select rows in **Recent submissions** or **Inspections** and choose **Move to Trash**. The header checkbox selects eligible rows on the current page. Wait for active analysis and PDF generation to finish first.
+
+Open **Administration → Trash** to select records, review their references and confirm **Restore** or **Delete permanently**. Records stay in Trash until an admin takes action. Restoring brings back photos and findings and may resume queued work. Issue new sharing links after restoring. Old links stay revoked.
+
+Permanent deletion removes the records and associated files. Audit history and messages already delivered to Telegram remain. Inspections permanently deleted before Trash was added cannot be restored here.
+
 ## Inspection and review
 
 Choose **New inspection**, add the purpose and mode, and upload still JPEG, PNG or WebP images. Administrators can open **Telegram bot → System settings · Upload limit** to set the maximum photos per inspection for both Web and Telegram. Choose 1–5 or enter a custom count from 1 to 50 and select **Save limit**. The initial value is 12. Existing inspections are preserved. Each Telegram album or single submission is checked independently before download. Telegram's own album limits still apply. Limits remain 12 MiB per file, 60 MiB per upload and 32 megapixels per image. Telegram accepts photos, documents and short albums. Use /inspect for guided capture, /language km or /language en for prompts, and /mode FAST, /mode STANDARD or /mode ADVANCED, then send evidence. Use /history to check recent reports.

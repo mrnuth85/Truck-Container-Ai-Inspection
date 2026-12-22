@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 import cv2
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from db import Session, Export, User, storage, now, env
+from db import Inspection, Session, Export, User, storage, now, env
 from workflow import scope, report
 
 
@@ -192,6 +192,8 @@ def generate(key):
     with Session.begin() as db:
         job = db.query(Export).filter_by(id=key).with_for_update().first()
         if not job or job.status != "queued":
+            return
+        if not db.get(Inspection, job.inspection):
             return
         job.status = "processing"
         job.updated = now()

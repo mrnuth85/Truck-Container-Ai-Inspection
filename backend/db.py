@@ -14,11 +14,12 @@ from sqlalchemy import (
     Boolean,
     BigInteger,
     create_engine,
+    event,
     URL,
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.orm import declarative_base, sessionmaker, with_loader_criteria
 from cryptography.fernet import Fernet
 from argon2 import PasswordHasher
 
@@ -145,10 +146,21 @@ class Inspection(Base):
     run = Column(String(32), default=uid)
     error = Column(String(200))
     notified = Column(Boolean, default=False)
+    deleted_at = Column(BigInteger, index=True)
+    deleted_by = Column(Integer)
     bypass_cache = Column(Boolean, default=False)
 
     def ref(self):
         return f"INS/{time.strftime('%y', time.gmtime(self.created))}-{self.id:06}"
+
+
+@event.listens_for(Session, "do_orm_execute")
+def hide_trashed_inspections(state):
+    # Apply to list, aggregate, join, worker and primary-key reads alike.
+    if state.is_select and not state.execution_options.get("include_trash"):
+        state.statement = state.statement.options(
+            with_loader_criteria(Inspection, Inspection.deleted_at.is_(None), include_aliases=True)
+        )
 
 
 class Photo(Base):

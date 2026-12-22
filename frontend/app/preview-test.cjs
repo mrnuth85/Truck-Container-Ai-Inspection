@@ -19,7 +19,7 @@ const {pages,readRoute,routePath}=require('./routes')
 for (const p of [...pages,'inspections/17','inspections/new','telegram/accounts/123']) {
   assert.equal(routePath(readRoute('/'+p,true,true)), '/'+p)
 }
-for(const p of ['vehicles','users','telegram/accounts/123','inspections/new','inspections/bad']){
+for(const p of ['trash','vehicles','users','telegram/accounts/123','inspections/new','inspections/bad']){
   assert.equal(routePath(readRoute('/'+p,false,false)), '/inspections')
 }
 const Photo=require('./inspection-photo').default
@@ -232,5 +232,12 @@ assert.match(render(Report,{item:{...item,driver_cleared:true,status:"APPROVED"}
 console.log('Admin upload presets, custom value and driver clearance passed')
 const selectionFeed = render(ActivityFeed,feed)
 assert.match(selectionFeed,/Select all visible inspections/)
-assert.match(selectionFeed,/Delete selected/)
+assert.match(selectionFeed,/Move to Trash/)
 assert.equal((selectionFeed.match(/role="checkbox"/g)||[]).length,feed.snapshot.items.length+1)
+const {TrashList}=require('./trash')
+const trashProps={km:false,page:1,data:{items:[{...item,sender:'Test sender',deleted_by:'Admin',deleted_at:item.created}],total:21}}
+const trashMarkup=render(TrashList,trashProps)
+for(const text of ['Restore','Delete permanently','Test sender','Deleted by Admin','Select '+item.ref,'Next']) assert.ok(trashMarkup.includes(text),text)
+assert.match(render(TrashList,{...trashProps,km:true}),/ស្ដារឡើងវិញ/)
+assert.match(render(TrashList,{...trashProps,data:{items:[],total:0}}),/Trash is empty/)
+console.log('Admin Trash navigation, actions, pagination, Khmer and empty state passed')

@@ -1,5 +1,5 @@
 import driver_advice
-from inspection_delete import Selection, delete_selected
+from inspection_delete import Selection, change_selection, trash_page
 from model_catalog import CatalogRequest, ModelTest, catalog_key, load_models
 from vision import cooldown, GatewayThrottle, retry_after
 import sign_in
@@ -411,7 +411,22 @@ def save_vehicle(data: Asset, id: int | None = None, user=ADMIN, db=DB):
 
 @app.post("/api/inspections/delete-selected")
 def remove_inspections(data: Selection, user=ADMIN, db=DB):
-    return delete_selected(db, user, data)
+    return change_selection(db, user, data, "trash")
+
+
+@app.get("/api/admin/trash")
+def list_trash(page: int = Query(1, ge=1), user=ADMIN, db=DB):
+    return trash_page(db, page)
+
+
+@app.post("/api/admin/trash/restore")
+def restore_inspections(data: Selection, user=ADMIN, db=DB):
+    return change_selection(db, user, data, "restore")
+
+
+@app.post("/api/admin/trash/purge")
+def purge_inspections(data: Selection, user=ADMIN, db=DB):
+    return change_selection(db, user, data, "purge")
 
 
 @app.get("/api/inspections")
@@ -703,7 +718,9 @@ def shared(db, token):
     )
     link = db.get(Share, digest(token))
     require(link and link.expires > now(), "Link expired or revoked", 404)
-    return db.get(Inspection, link.inspection)
+    item = db.get(Inspection, link.inspection)
+    require(item, "Link expired or revoked", 404)
+    return item
 
 
 @app.get("/api/shared")
@@ -1036,7 +1053,8 @@ def admin_monitor(user=ADMIN, db=DB):
 
 
 def visible_notices(db, user):
-    query = db.query(Notice).filter_by(owner=user.id)
+    active_ids = db.query(Inspection.id).filter(Inspection.deleted_at.is_(None))
+    query = db.query(Notice).filter_by(owner=user.id).filter(Notice.inspection.in_(active_ids))
     if user.role not in ADMINS:
         query = query.filter(~Notice.message.startswith("Admin · "))
     return query
@@ -1257,6 +1275,7 @@ def corrections(user=ADMIN, db=DB):
             for rev, p in (
                 read.query(Revision, Photo)
                 .join(Photo, Photo.id == Revision.photo)
+                .join(Inspection, Inspection.id == Photo.inspection)
                 .order_by(Revision.id)
                 .yield_per(50)
             ):

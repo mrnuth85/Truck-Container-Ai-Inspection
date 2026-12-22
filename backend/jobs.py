@@ -151,7 +151,7 @@ def recover():
         ).update({"status": "queued"})
         exports = [
             j.id
-            for j in db.query(Export)
+            for j in db.query(Export).join(Inspection, Inspection.id == Export.inspection)
             .filter(Export.status == "queued", Export.updated < now() - 30)
             .limit(50)
         ]

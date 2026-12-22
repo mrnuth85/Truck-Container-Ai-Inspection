@@ -1243,3 +1243,20 @@ button.inspectionCheck { flex-shrink: 0; }
 @media (max-width: 680px) {
   .inspectionList .selectPhoto { flex-direction: column; align-items: flex-start; gap: 6px; }
 }
+
+.trashList { padding: 0; gap: 0; overflow: hidden; }
+.trashIntro, .trashPages { display: flex; align-items: center; padding: 20px; gap: 14px; }
+.trashIntro svg { color: var(--sub); flex: none; }
+.trashIntro h2 { margin: 0; font-size: 17px; }
+.trashIntro p, .trashRow small { display: block; margin: 4px 0 0; font-size: 13px; color: var(--sub); }
+.trashRow { display: grid; align-items: center; gap: 14px; grid-template-columns: auto 1fr 1fr 1fr;
+  border-top: 1px solid var(--line); padding: 16px 20px; font-size: 14px; overflow-wrap: anywhere; }
+.trashRow[data-selected='true'] { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.trashList .selectionBar button[data-slot='button']:last-of-type { margin-left: 0; }
+.selectionBar button.restoreSelection[data-slot='button']:not(:disabled),
+button.restoreSelection[data-slot='alert-dialog-action'] { background: #00776b; color: white; }
+@media (max-width: 760px) {
+  .trashRow { grid-template-columns: auto 1fr; gap: 8px 14px; }
+  .trashRow .inspectionCheck { grid-row: 1 / 4; align-self: start; }
+  .trashList .selectionBar button[data-slot='button'] { margin-left: 0; }
+}

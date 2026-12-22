@@ -210,7 +210,7 @@ def deliver(pid, *, recover_skipped=False):
         photo = db.get(Photo, pid)
         item = db.get(Inspection, photo.inspection)
         # Also guard redelivered tasks and the periodic recovery worker.
-        if item.status not in RESULT_STATUSES or not approved(photo):
+        if not item or item.status not in RESULT_STATUSES or not approved(photo):
             return
         user = db.get(User, item.owner)
         enabled, token, _, _ = configuration(db)

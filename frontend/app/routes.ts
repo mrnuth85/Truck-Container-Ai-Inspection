@@ -1,4 +1,4 @@
-export const pages = ['monitor','inspections','fleet-reports','telegram','ai-providers','performance','users','audit-log'] as const;
+export const pages = ['monitor','inspections','fleet-reports','telegram','ai-providers','performance','users','audit-log','trash'] as const;
 export type PageName = typeof pages[number];
 export const endpoints = {
   'ai-providers':'providers', performance:'metrics', users:'users', 'audit-log':'audit'

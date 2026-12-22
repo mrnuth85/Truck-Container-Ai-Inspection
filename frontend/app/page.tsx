@@ -1,7 +1,8 @@
 'use client';
 import { useInspectionSelection } from './inspection-selection';
 import { SignIn } from './sign-in';
-import { Menu, PanelLeft, ChevronRight, UploadCloud } from 'lucide-react';
+import Trash from "./trash";
+import { Trash2, Menu, PanelLeft, ChevronRight, UploadCloud } from 'lucide-react';
 import { Sheet, SheetContent, SheetTrigger, SheetTitle, SheetDescription } from '../components/ui/sheet';
 import { Avatar, AvatarFallback } from '../components/ui/avatar';
 import { Separator } from '../components/ui/separator';
@@ -53,6 +54,7 @@ const tabs = {
   telegram: ['Telegram bot', 'បូត Telegram', Send],
   'ai-providers': ['AI providers', 'អ្នកផ្តល់ AI', Settings],
   performance: ['Performance', 'ប្រសិទ្ធភាព', Activity],
+  trash: ['Trash', 'ធុងសំរាម', Trash2],
   users: ['Users', 'អ្នកប្រើប្រាស់', Users],
   'audit-log': ['Audit log', 'កំណត់ហេតុ', ShieldCheck],
 } as const;
@@ -159,7 +161,7 @@ export default function Page() {
     run(init).finally(() => setLoading(false));
   }, []);
   useEffect(() => {
-    if (!user || tab === 'monitor' || tab === 'telegram' || tab === 'fleet-reports' || create) return;
+    if (!user || tab === 'trash' || tab === 'monitor' || tab === 'telegram' || tab === 'fleet-reports' || create) return;
     let live = true;
     const timer = setTimeout(async () => {
       try {
@@ -554,6 +556,8 @@ export default function Page() {
           <Monitor {...liveAdmin} km={km} open={open} navigate={navigate} />
         ) : tab === 'fleet-reports' ? (
           <Analytics run={run} />
+        ) : tab === 'trash' && admin ? (
+          <Trash km={km} />
         ) : tab !== 'inspections' ? (
           <Admin key={tab} tab={tab as AdminPage} rows={data} run={run} refresh={refresh} user={user} />
         ) : id ? (

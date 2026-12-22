@@ -2958,7 +2958,31 @@ def test_admin_delete_selected(client):
         for f in files:
             f.write_bytes(b"fixture")
     response = client.post(path, json={"ids":[first, second, first]})
+    assert response.json() == {"trashed":2}
+    trash = "/api/admin/trash"
+    assert all(f.exists() for f in [*files, storage / pid])
+    assert client.get("/api/inspections").json()["total"] == 1
+    assert [i["id"] for i in client.get("/api/admin/monitor").json()["items"]] == [keep]
+    assert client.get(f"/api/inspections/{first}").status_code == 404
+    page = client.get(trash).json()
+    assert page["total"] == 2 and {i["id"] for i in page["items"]} == {first, second}
+    assert page["items"][0]["deleted_by"] == "admin@example.org"
+    with Session() as db:
+        assert db.get(Inspection, first) is None
+        assert db.query(Share).count() == 0
+    for action in ("/purge", "/restore"):
+        assert client.post(trash + action, json={"ids":[first, keep]}).status_code == 409
+    assert client.post(trash + "/restore", json={"ids":[first]}).json() == {"restored":1}
+    assert client.get(f"/api/inspections/{first}").status_code == 200
+    assert client.get(trash).json()["total"] == 1
+    assert client.get("/api/inspections").json()["total"] == 2
+    assert first in [i["id"] for i in client.get("/api/admin/monitor").json()["items"]]
+    assert client.post(trash + "/purge", json={"ids":[first]}).status_code == 409
+    assert client.post(path, json={"ids":[first]}).status_code == 200
+    response = client.post(trash + "/purge", json={"ids":[first, second]})
     assert response.json() == {"deleted":2, "cleanup_failed":0}
+    assert client.get(trash).json()["total"] == 0
+    assert client.post(trash + "/restore", json={"ids":[first]}).status_code == 409
     assert all(not f.exists() for f in [*files, storage / pid])
     assert (storage / other).exists()
     assert [i["id"] for i in client.get("/api/inspections").json()["items"]] == [keep]
@@ -2980,8 +3004,11 @@ def test_delete_selection_guardrails(client):
         db.add(User(role="inspector", email="inspector@example.org",
                     password=passwords.hash("test-only-long")))
         pid = db.query(Photo).filter_by(inspection=a).one().id
-    assert sign("inspector").post(path, json={"ids":[a]}).status_code == 403
-    assert client.post(path, json={"ids":[a]}, headers={"x-csrf":"bad"}).status_code == 403
+    inspector = sign("inspector")
+    assert inspector.get("/api/admin/trash").status_code == 403
+    for route in (path, "/api/admin/trash/purge", "/api/admin/trash/restore"):
+        assert inspector.post(route, json={"ids":[a]}).status_code == 403
+        assert client.post(route, json={"ids":[a]}, headers={"x-csrf":"bad"}).status_code == 403
     for ids in ([], [True], [0], [a]*51):
         assert client.post(path, json={"ids":ids}).status_code == 422
     assert client.post(path, json={"ids":[a,999999]}).status_code == 409
@@ -2993,3 +3020,27 @@ def test_delete_selection_guardrails(client):
         db.add(Export(inspection=b,owner=1,status="processing"))
     assert client.post(path, json={"ids":[a,b]}).status_code == 409
     assert (storage / pid).exists() and client.get("/api/inspections").json()["total"] == 2
+
+
+def test_trash_visibility_and_resume(client):
+    from db import Notice, Photo, Event
+    iid = upload(client)
+    with Session.begin() as db:
+        item = db.get(Inspection, iid)
+        pid = db.query(Photo.id).filter_by(inspection=iid).scalar()
+        db.add(Notice(owner=1, inspection=iid, message="Trash visibility test"))
+    url = f"/api/photos/{pid}?thumbnail=true"
+    assert client.get(url).status_code == 200
+    assert client.post("/api/inspections/delete-selected", json={"ids":[iid]}).is_success
+    assert client.get(url).status_code == 404
+    assert client.get("/api/admin/monitor").json()["today"] == 0
+    assert client.get("/api/notices/history").json()["items"] == []
+    with Session() as db:
+        assert pipeline.locked(db, iid, item.run) is None
+    assert client.post("/api/admin/trash/restore", json={"ids":[iid]}).is_success
+    assert client.get(url).status_code == 200
+    assert client.get("/api/admin/monitor").json()["today"] == 1
+    assert client.get("/api/notices/history").json()["items"]
+    with Session() as db:
+        assert pipeline.locked(db, iid, item.run).status == item.status
+        assert db.query(Event).filter_by(action="Restored inspection", inspection=iid).count() == 1
