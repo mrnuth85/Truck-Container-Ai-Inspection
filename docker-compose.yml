@@ -5,7 +5,7 @@ x-server: &server
   env_file:
     - path: .env
       required: false
-  environment:
+  environment: &server-env
     MYSQL_HOST: ${MYSQL_HOST:-mysql-container}
     MYSQL_PORT: ${MYSQL_PORT:-3306}
     REDIS_URL: ${REDIS_URL:-redis://Redis-On-Mac:6379/0}
@@ -24,6 +24,9 @@ services:
     command: ["python", "bootstrap.py"]
   api:
     <<: *server
+    environment:
+      <<: *server-env
+      LOGIN_PROXY_HOST: web
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8087/api/health',timeout=4)"]
       interval: 10s
@@ -36,7 +39,7 @@ services:
   notifications:
     <<: *server
     # Both notification threads reuse the same Telegram HTTPS connection pool.
-    command: celery -A jobs worker -Q sv.notifications --pool=threads --concurrency=2 -l WARNING
+    command: python -m celery -A jobs worker -Q sv.notifications --pool=threads --concurrency=2 -l WARNING
   exports:
     <<: *server
     command: celery -A jobs worker -Q sv.exports --concurrency=1 -l WARNING

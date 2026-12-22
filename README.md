@@ -90,6 +90,12 @@ curl -fsS http://localhost:8087/api/v1/ready
 
 Expect `setup` to exit with code 0. The long-running services are `web`, `api`, `worker`, `notifications`, `exports`, `scheduler` and `bot`. The bot waits until enabled. The [API docs](http://localhost:8087/api/docs) are available through the same gateway.
 
+### Sign-in and trusted devices
+
+Standard sign-ins last eight hours. **Remember me** is off by default. Select it only on a private device. Remembered sessions have no server-side expiry. The app renews a 365-day HttpOnly cookie when it loads your account. Clearing cookies or leaving the app unopened beyond that period requires another sign-in. Use the account icon to revoke a lost device's session. Signing out removes the current session. Changing or resetting a password revokes all sessions.
+
+Redis limits sign-in to eight failed or pending attempts per normalized email and 60 per client IP over five minutes. The login page shows the wait from the server’s `Retry-After` header. Docker Compose sets `LOGIN_PROXY_HOST=web` for the API. Only requests from that proxy can use the client address it supplies. Keep the API private and enable HTTPS with `APP_ENV=production` for production use.
+
 ## 4. Configure a vision provider
 
 Sign in as admin and open **AI providers → + Add provider**. Configure at least one route before testing photo analysis. Without one, uploads are retained and failed inspections can be reanalyzed later.
@@ -133,12 +139,18 @@ If your gateway offers these model IDs, create two separately named **Compatible
 
 | Route | Model | Checked modes |
 | --- | --- | --- |
-| Fleet FAST | `codex/gpt-6.3-astra` | FAST only |
+| Fleet FAST | `cx/gpt-6.3-astra` | FAST only |
 | Fleet Detailed | `codex/gpt-6.3-astra-medium` | STANDARD and ADVANCED |
 
 Under **Routing and analysis settings**, select **Priority**, choose **FAST** as the default and **Save settings**. Authorize fallback only if photos may be sent to another enabled provider. On the exact configured gateway endpoint, the FAST Astra route requests priority processing and uses local Khmer advice for Khmer output. The gateway may ignore the request. Routing priority controls provider order and cannot guarantee a response within ten seconds.
 
 Other adapters include Gemini (model-specific `generateContent` endpoint), Ollama (`/api/generate`) and Custom (flat model, prompt and base64 image fields plus a dotted result path). Review [implementation status](docs/status.md) before using fleet photos.
+
+The gateway-specific FAST path also recognizes `codex/gpt-6.3-astra`. Khmer FAST uses numeric part IDs and streamed JSON. It validates the complete response before annotating. STANDARD and ADVANCED use the Medium route and can take longer. ADVANCED can incur a second request.
+
+The [catalog](backend/components.json) defines 65 container parts. Keep IDs and codes permanent within each vehicle type. Add new entries with unused IDs. Left and right follow the view from the doors looking inward. Use the generic side panel when orientation is unclear. A gray entry means there is no visible evidence for that code. Coverage counts reported part codes, including generic and specific alternatives. It does not measure inspection completeness. Historical results retain the original checklist until reanalysis.
+
+See [timing and recognition checks](docs/fast-vision-benchmark.md#container-catalog-v2) for the benchmark and local measurement command.
 
 ## 5. Connect the Telegram bot
 
@@ -155,7 +167,15 @@ Polling works from a local Docker installation with outbound internet access. It
 /mode FAST
 ```
 
-5. Expect a temporary confirmation followed by an annotated JPEG and a Khmer caption. The confirmation is removed after successful image delivery. In **Telegram bot → Recent uploads**, open the inspection reference. Check the submitter and compare the original and annotated views in **Inspections**.
+5. Expect **one reply per unique photo**. The annotated JPEG includes driver guidance and the numbered AI findings in its caption. A temporary receipt appears during processing and is removed after the last result for the upload is sent. Open **Telegram bot → Recent uploads** for the full report.
+
+Serious damage or a safety warning triggers **Do not use**. Other concerns require an in-person inspection. Even a clear-looking photo cannot authorize loading or transport. If analysis fails, the retry message includes a hold instruction. Videos receive a request for clear still photos and are not analyzed.
+
+In **Telegram bot → System settings · Reply buttons**, admins can enable **👍 Good**, **👎 Bad** and **🔄 Retry** independently and select **Save actions**. All start off. New replies show the enabled buttons. Disabling a button also blocks its use on older replies. In webhook mode, include `callback_query` alongside `message` in allowed updates.
+
+Only the original sender can rate a result. Changing a vote replaces it in the totals. Retry creates one new inspection per reply for that photo alone, bypasses the cache and may incur provider charges. Failed analyses offer only Retry when enabled.
+
+Admins can open **Inspections → photo thumbnail → Telegram · Combined reply**. Timing starts at bot receipt and ends when Telegram accepts the reply, including retries. Historical two-message timings remain available. Telegram does not report when the driver actually viewed the message.
 
 Use `/inspect` for guided capture, `/language en` for English, `/mode STANDARD` or `/mode ADVANCED` for more detail, and `/history` for recent reports. Group chats are ignored. **Telegram accounts** lets administrators search by numeric ID, name or username and open the sender's photo history. New Telegram senders receive no dashboard login.
 

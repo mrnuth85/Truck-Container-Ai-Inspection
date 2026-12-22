@@ -107,7 +107,7 @@ def revision(token):
             .join(User, User.id == Login.user)
             .where(
                 Login.id == token,
-                Login.expires > now(),
+                Login.valid(),
                 User.active.is_(True),
                 User.role.in_(ADMINS),
             )

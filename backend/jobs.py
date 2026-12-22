@@ -2,8 +2,12 @@ from telegram_config import configuration
 from db import Export, storage, PushDelivery
 import asyncio
 import time
-from telegram_results import deliver, delete_confirmation, warm_connection
-from db import TelegramConfirmation
+from telegram_results import (
+    deliver,
+    delete_confirmation,
+    warm_connection,
+)
+from db import TelegramConfirmation, TelegramTiming
 from celery import Celery
 from db import Session, Inspection, Photo, User, now, uid, env, audit
 from workflow import share
@@ -165,23 +169,34 @@ def notify(id, run):
                 return
             photo = pending[0]
             last = len(pending) == 1
+            timing = db.get(TelegramTiming, photo.id)
+            if timing and timing.run != run:
+                timing = None
             link = (
                 share(db, item)
                 if last
                 and env.get("TELEGRAM_PUBLIC_BASE_URL", "").startswith("https://")
                 else ""
             )
+            from telegram_actions import keyboard
+
+            photo.reply_markup = keyboard(db, photo, run)
             sending = time.time()
             sent = deliver(token, user.telegram, photo, item.ref(), link)
+            sent_ms = time.time_ns() // 1_000_000
+            if timing and sent == "sendPhoto":
+                # Both contents were accepted in the same sendPhoto request.
+                timing.image_ms = timing.driver_ms = sent_ms
+                timing.driver_start_ms = None
             print(
-                f"telegram_result inspection={id} language={photo.telegram_language} method={sent} boxes={sum(bool(d.get('bounding_box')) for d in (photo.result or {}).get('damages', []))} sending={sending:.3f} end={time.time():.3f}",
+                f"telegram_result inspection={id} language={photo.telegram_language} method={sent} combined=1 boxes={sum(bool(d.get('bounding_box')) for d in (photo.result or {}).get('damages', []))} sending={sending:.3f} end={sent_ms / 1000:.3f}",
                 flush=True,
             )
             if not sent:
                 db.rollback()
                 return
             photo.telegram_sent_run = run
-            receipt = db.get(TelegramConfirmation, id) if sent == "sendPhoto" else None
+            receipt = db.get(TelegramConfirmation, id) if last else None
             cleanup = (
                 receipt is not None
                 and str(receipt.chat_id) == user.telegram
@@ -189,6 +204,7 @@ def notify(id, run):
             )
             if cleanup:
                 receipt.delivered = True
+            photo.telegram_driver_run = run
             if last:
                 item.notified = True
         if cleanup:

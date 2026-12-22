@@ -10,7 +10,8 @@ import time
 import httpx
 from PIL import Image, ImageDraw, ImageOps, features
 
-from db import storage
+from db import storage, container_parts
+from driver_advice import advice
 from pdf_export import font
 
 # Severity order also controls which findings appear first in a short caption.
@@ -66,6 +67,20 @@ LEGACY_LABELS = {
 }
 
 
+def part_label(finding, km=True):
+    part = container_parts.get(finding.get("component_code"))
+    if not part:
+        return ""
+    name = part["km" if km else "en"]
+    if part["side"] == "UNKNOWN":
+        side = finding.get("side")
+        if side in ("LEFT", "RIGHT"):
+            name += " " + (
+                {"LEFT": "ឆ្វេង", "RIGHT": "ស្តាំ"}[side] if km else side.lower()
+            )
+    return name
+
+
 def preview_findings(photo):
     items = findings(photo)
     rows = []
@@ -87,6 +102,7 @@ def preview_findings(photo):
                 level=level,
                 color=color,
                 label=label,
+                part=part_label(d),
                 located=bool(d.get("bounding_box")),
                 box=d.get("bounding_box"),
                 description=(
@@ -102,6 +118,7 @@ def preview_findings(photo):
     extra = result.get("review_candidates", [])
     return dict(
         analyzed=bool(result),
+        driver_advice=advice([result]),
         findings=rows,
         urgent=any(
             d["severity"] == "CRITICAL" or d.get("safety_warning")
@@ -114,7 +131,8 @@ def preview_findings(photo):
 def caption(photo, ref, link=""):
     km = photo.telegram_language != "en"
     items = findings(photo)
-    lines = [f"AI · {ref}"]
+    # Reserve the full driver instruction before fitting individual findings.
+    lines = [f"AI · {ref}", advice([photo.result], km), ""]
     if not photo.result:
         lines.append(
             "វិភាគមិនបាន។ សូមផ្ញើរូបច្បាស់ម្ដងទៀត។"
@@ -145,35 +163,18 @@ def caption(photo, ref, link=""):
                 action = (
                     "សូមឱ្យជាងពិនិត្យផ្ទាល់។" if km else "Have a technician inspect this area."
                 )
-            line = f"{number(n,km)}. {short(label,40)} · {level}{position}\n   → {short(action,80)}"
-            if n > 5 or len(("\n".join(lines + [line])).encode("utf-16-le")) > 1700:
+            part = part_label(d, km)
+            prefix = part + " · " if part else ""
+            line = f"{number(n, km)}. {prefix}{short(label, 40)} · {level}{position}\n   → {short(action, 80)}"
+            if n > 5 or len(("\n".join(lines + [line])).encode("utf-16-le")) > 1960:
                 remaining = len(items) - n + 1
                 lines.append(
-                    f"នៅសល់ {number(remaining,km)} ចំណុចទៀត។"
+                    f"នៅសល់ {number(remaining, km)} ចំណុចទៀត។"
                     if km
                     else f"{remaining} more findings."
                 )
                 break
             lines.append(line)
-    if photo.result:
-        extra = photo.result.get("review_candidates", [])
-        if any(
-            d["severity"] == "CRITICAL" or d.get("safety_warning")
-            for d in items + extra
-        ):
-            lines.append(
-                "⚠️ សូមឱ្យជាងពិនិត្យជាបន្ទាន់។"
-                if km
-                else "⚠️ Urgent in-person inspection needed."
-            )
-        elif extra or photo.result.get("quality_issues"):
-            lines.append(
-                "សូមពិនិត្យផ្ទាល់ និងថតបន្ថែម។"
-                if km
-                else "Check in person and provide more views."
-            )
-        else:
-            lines.append("សូមផ្ទៀងផ្ទាត់ផ្ទាល់។" if km else "Confirm in person.")
     if link and len("\n".join(lines + [link]).encode("utf-16-le")) <= 2048:
         lines.append(link)
     return "\n".join(lines)
@@ -203,7 +204,7 @@ def annotated(photo, *, khmer=None, telegram_padding=True):
         right, bottom = dx + round((x + bw) * w), dy + round((y + bh) * h)
         level, color = LEVELS[d["severity"]]
         draw.rectangle((left, top, right, bottom), outline=color, width=width)
-        text = f"{number(n,km)}  {level if km else d['severity'].title()}"
+        text = f"{number(n, km)}  {level if km else d['severity'].title()}"
         if km and not features.check("raqm"):
             text = str(n)
         face = font(size, km and len(text) > 2)
@@ -220,8 +221,8 @@ def annotated(photo, *, khmer=None, telegram_padding=True):
         for a, b in positions:
             a, b = max(0, min(a, image.width - tw)), max(0, min(b, image.height - th))
             if all(
-                a + tw <= l or b + th <= t or a >= r or b >= bt
-                for (l, t, r, bt), *_ in labels
+                a + tw <= x0_box or b + th <= t or a >= r or b >= bt
+                for (x0_box, t, r, bt), *_ in labels
             ):
                 break
         labels.append(
@@ -237,7 +238,10 @@ def annotated(photo, *, khmer=None, telegram_padding=True):
         draw.rounded_rectangle(rect, radius=width, fill=color)
         draw.text(point, text, font=face, fill="white")
     buf = io.BytesIO()
-    fast = getattr(photo, "model", None) == "codex/gpt-6.3-astra" and km
+    fast = (
+        getattr(photo, "model", None) in ("codex/gpt-6.3-astra", "cx/gpt-6.3-astra")
+        and km
+    )
     image.save(buf, "JPEG", quality=82 if fast else 90, optimize=fast)
     return buf.getvalue()
 
@@ -275,7 +279,7 @@ def warm_connection():
         _warm_lock.release()
 
 
-def deliver(token, chat, photo, ref, link=""):
+def reply_context(chat, photo):
     data = {"chat_id": chat}
     if photo.telegram_message_id:
         data["reply_parameters"] = json.dumps(
@@ -284,6 +288,13 @@ def deliver(token, chat, photo, ref, link=""):
                 "allow_sending_without_reply": True,
             }
         )
+    return data
+
+
+def deliver(token, chat, photo, ref, link=""):
+    data = reply_context(chat, photo)
+    if markup := getattr(photo, "reply_markup", None):
+        data["reply_markup"] = json.dumps(markup, ensure_ascii=False)
     text = caption(photo, ref, link)
     try:
         jpeg = annotated(photo) if photo.result else None

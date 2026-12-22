@@ -21,8 +21,12 @@ TEXT = {
         "ផ្ញើរូបថត ឬកម្រងរូបថត។ សម្រាប់ព័ត៌មានលម្អិត សូមផ្ញើឯកសារដើម។",
     ),
     "received": (
-        "Received. Your Telegram ID and profile name are recorded with this inspection. Photos are sent for AI analysis.",
-        "បានទទួលរូបថតហើយ។ សូមរង់ចាំបន្តិច។",
+        "✅ Photo received. Checking for damage…",
+        "✅ បានទទួលរូបថតហើយ។ កំពុងពិនិត្យការខូចខាត…",
+    ),
+    "video": (
+        "Videos cannot be assessed. Please send clear still photos of the whole container and close-ups of the damage from a safe place. Do not use it until an authorized inspector checks and clears it.",
+        "មិនអាចវាយតម្លៃតាមវីដេអូបានទេ។ សូមផ្ញើរូបថតច្បាស់នៃកុងតឺន័រទាំងមូល និងរូបថតជិតកន្លែងខូចខាតពីទីតាំងដែលមានសុវត្ថិភាព។ កុំប្រើប្រាស់រហូតដល់អ្នកត្រួតពិនិត្យពិនិត្យផ្ទាល់ និងអនុញ្ញាត។",
     ),
     "limit": (
         "Up to 12 photos, 12 MB each, 60 MB total.",

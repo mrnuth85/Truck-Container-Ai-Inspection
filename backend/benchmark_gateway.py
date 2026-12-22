@@ -55,21 +55,23 @@ def synthetic_scene(variant):
     return scene.resize((1200, 900)) if variant >= 2 else scene
 
 
-async def trial(p, model, variant, limit):
+async def trial(p, model, variant, limit, mode="FAST"):
     provider = SimpleNamespace(
         **{k: v for k, v in vars(p).items() if not k.startswith("_")}
     )
     provider.model = model
-    photo = SimpleNamespace(id="scene.jpg", telegram_language="km", source="telegram")
-    row = dict(model=model, variant=variant)
+    photo = SimpleNamespace(
+        model=model, id="scene.jpg", telegram_language="km", source="telegram"
+    )
+    row = dict(model=model, variant=variant, mode=mode)
     start = time.perf_counter()
     try:
-        image = vision.prepare(photo, "FAST")
+        image = vision.prepare(photo, mode)
         async with httpx.AsyncClient(
             timeout=limit, trust_env=False, follow_redirects=False
         ) as client:
             r = await asyncio.wait_for(
-                vision.request(client, provider, image, "FAST", language="km"), limit
+                vision.request(client, provider, image, mode, language="km"), limit
             )
         row["inference"] = round(time.perf_counter() - start, 3)
         photo.result = r
@@ -100,7 +102,10 @@ async def trial(p, model, variant, limit):
             tokens=r.get("_usage", {}),
             jpeg=len(jpeg),
         )
-        row["caption"] = text[:320]
+        row["parts"] = [d["component_code"] for d in r["damages"]]
+        row["views"] = r["visible_sides"]
+        row["defects"] = [d["damage_type"] for d in r["damages"]]
+        row["caption_chars"] = len(text)
         row["locations"] = boxes[:4]
         row["status"] = (
             "valid"

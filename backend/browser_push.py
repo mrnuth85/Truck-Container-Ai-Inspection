@@ -109,7 +109,7 @@ def enqueue(db, item):
         db.query(PushDevice.session_id)
         .join(Login, Login.id == PushDevice.session_id)
         .join(User, User.id == Login.user)
-        .filter(Login.expires > now(), User.active.is_(True), User.role.in_(ADMINS))
+        .filter(Login.valid(), User.active.is_(True), User.role.in_(ADMINS))
     ):
         db.add(PushDelivery(session_id=sid, inspection=item.id))
         queued = True
@@ -177,7 +177,7 @@ def deliver(inspection=None):
             if (
                 not device
                 or not login
-                or login.expires <= now()
+                or login.expired()
                 or not user
                 or not user.active
                 or user.role not in ADMINS

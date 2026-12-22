@@ -5,11 +5,12 @@ import io
 import time
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message
 from aiogram.fsm.storage.redis import RedisStorage, DefaultKeyBuilder
 from aiogram.fsm.context import FSMContext
 from fastapi import HTTPException
-from db import env, Session, User, Inspection, uid, now
+from db import env, Session, User, Inspection, TelegramConfirmation, uid, now
 from sqlalchemy.exc import IntegrityError
 from workflow import submit, MODES
 
@@ -21,11 +22,25 @@ dp = Dispatcher(
 )
 
 
+@dp.callback_query(F.data.startswith("sv:"))
+async def result_action(query):
+    from telegram_actions import respond
+
+    chat = query.message.chat if query.message else None
+    if not chat or chat.type != "private" or chat.id != query.from_user.id:
+        await query.answer("Unavailable · មិនអាចប្រើបានទេ")
+        return
+    try:
+        answer = await asyncio.to_thread(respond, query.data, chat.id)
+    except (OSError, HTTPException):
+        answer = "Action failed · មិនអាចអនុវត្តបានទេ"
+    await query.answer(answer)
+
+
 def track_sender(sender):
     # The unique Telegram ID, never a changeable handle or name, owns history.
     telegram = str(sender.id)
     with Session() as db:
-
         user = db.query(User).filter_by(telegram=telegram).first()
         if user is None:
             user = User(
@@ -70,6 +85,7 @@ class PrivateSender(BaseMiddleware):
             or event.chat.id != sender.id
         ):
             return
+        data["received_ms"] = time.time_ns() // 1_000_000
         owner = await asyncio.to_thread(track_sender, sender)
         if owner is None:
             return await event.answer("Account disabled.")
@@ -144,28 +160,38 @@ async def guide(message: Message, owner: int, state: FSMContext):
 albums = {}
 
 
+@dp.message(
+    F.video
+    | F.video_note
+    | F.animation
+    | F.document.mime_type.startswith("video/")
+    | F.document.file_name.lower().endswith(
+        (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp")
+    )
+)
+async def request_stills(message: Message, state: FSMContext):
+    await message.answer(phrase("video", await state.get_data()))
+
+
 @dp.message(F.photo | F.document)
-async def scan(message: Message, owner: int, state: FSMContext):
-    started = time.time()
+async def scan(message: Message, owner: int, state: FSMContext, received_ms: int):
+    started = received_ms / 1000
     key = (owner, message.media_group_id or message.message_id)
     if key in albums:
-        albums[key].append(message)
+        albums[key].append((message, received_ms))
         return
-    albums[key] = [message]
+    albums[key] = [(message, received_ms)]
+    receipt = None
     try:
         data = await state.get_data()
         if data.get("step") in ("vehicle", "purpose", "mode"):
             return await message.answer(phrase(data["step"], data))
 
-        # aiogram returns an unhashable SendMessage awaitable. gather needs
-        # hashable inputs, so await it inside a coroutine for photos and albums.
-        async def acknowledge():
-            return await message.answer(phrase("received", data))
-
         if message.media_group_id:
-            # Keep the album collection window open while sending the acknowledgement.
-            confirmation, _ = await asyncio.gather(acknowledge(), asyncio.sleep(1.2))
-        batch = sorted(albums.pop(key), key=lambda m: m.message_id)
+            await asyncio.sleep(1.2)
+        batch, arrivals = zip(
+            *sorted(albums.pop(key), key=lambda pair: pair[0].message_id)
+        )
         files = [m.photo[-1] if m.photo else m.document for m in batch]
         if (
             len(files) > 12
@@ -181,13 +207,22 @@ async def scan(message: Message, owner: int, state: FSMContext):
                 await message.bot.download(f, destination=buf)
                 return buf.getvalue()
 
-        if message.media_group_id:
-            images = await asyncio.gather(*(download(f) for f in files))
-        else:
-            image, confirmation = await asyncio.gather(
-                download(files[0]), acknowledge()
-            )
-            images = [image]
+        async def acknowledge():
+            # An unavailable receipt must never prevent analysis.
+            try:
+                async with asyncio.timeout(3):
+                    return await message.answer(phrase("received", data))
+            except (TelegramAPIError, TimeoutError, OSError):
+                return None
+
+        receipt, *images = await asyncio.gather(
+            acknowledge(), *(download(f) for f in files), return_exceptions=True
+        )
+        if isinstance(receipt, BaseException):
+            raise receipt
+        for image in images:
+            if isinstance(image, BaseException):
+                raise image
         setting = data.get("mode")
 
         if not setting:
@@ -199,7 +234,7 @@ async def scan(message: Message, owner: int, state: FSMContext):
                 user = db.get(User, owner)
                 if not user.active or user.telegram != str(message.from_user.id):
                     raise HTTPException(403, "Account changed")
-                return submit(
+                item = submit(
                     db,
                     user,
                     images,
@@ -211,16 +246,19 @@ async def scan(message: Message, owner: int, state: FSMContext):
                     vehicle=data.get("vehicle"),
                     source="telegram",
                     telegram_messages=[m.message_id for m in batch],
-                    confirmation=(
-                        (message.bot.id, confirmation.message_id)
-                        if confirmation
-                        else None
-                    ),
+                    telegram_arrivals=arrivals,
+                    confirmation=(message.bot.id, receipt.message_id) if receipt else None,
                     telegram_language=language(data),
                     request_key=f"{message.bot.id}:{message.from_user.id}:{key[1]}",
                 )
 
-        item = await asyncio.to_thread(create)
+                # A redelivered update may return an existing inspection.
+                saved = db.get(TelegramConfirmation, item.id) if receipt else None
+                return item, saved and saved.message_id == receipt.message_id
+
+        item, tracked = await asyncio.to_thread(create)
+        if tracked:
+            receipt = None
         print(
             f"telegram_upload inspection={item.id} mode={setting} start={started:.3f} posted={int(message.date.timestamp())} queued={time.time():.3f}",
             flush=True,
@@ -232,6 +270,11 @@ async def scan(message: Message, owner: int, state: FSMContext):
         )
     finally:
         albums.pop(key, None)
+        if isinstance(receipt, Message):
+            try:
+                await receipt.delete()
+            except (TelegramAPIError, TimeoutError, OSError):
+                pass
 
 
 def polling_config():
@@ -265,7 +308,7 @@ async def poll(bot, redis, revision):
             updates = await bot.get_updates(
                 offset=offset,
                 timeout=4,
-                allowed_updates=["message"],
+                allowed_updates=["message", "callback_query"],
                 request_timeout=12,
             )
             if await asyncio.to_thread(polling_config) != (bot.token, revision):

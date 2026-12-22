@@ -1,5 +1,6 @@
 from routing import route, settings
 import asyncio
+import time
 import httpx
 from db import Session, Photo, Inspection, Attempt, now
 from workflow import move
@@ -27,6 +28,11 @@ async def process(id, run):
             )
             move(db, item, "FAILED")
             return
+    if item.source == "telegram" and mode == "FAST":
+        print(
+            f"fast_start inspection={id} photos={len(photos)} worker={time.time():.3f}",
+            flush=True,
+        )
     gate = asyncio.Semaphore(policy.concurrency)
     async with httpx.AsyncClient(
         timeout=60, trust_env=False, follow_redirects=False
@@ -58,6 +64,12 @@ async def process(id, run):
                     photo.provider = attempts[-1]["provider"]
                     photo.model = attempts[-1]["model"]
                     photo.duration_ms = sum(a["duration_ms"] for a in attempts)
+                    if photo.source == "telegram" and mode == "FAST":
+                        outcome = attempts[-1]["outcome"]
+                        print(
+                            f"fast_ready inspection={id} outcome={outcome} provider_ms={photo.duration_ms} ready={time.time():.3f}",
+                            flush=True,
+                        )
                     successes += 1
                     if successes == 1:
                         move(db, item, "AI_PRELIMINARY_COMPLETED")
@@ -82,6 +94,8 @@ async def process(id, run):
             (
                 "AI_COMPLETED"
                 if successes == len(photos)
-                else "PARTIAL" if successes else "FAILED"
+                else "PARTIAL"
+                if successes
+                else "FAILED"
             ),
         )

@@ -1,6 +1,6 @@
 from comparison import valid_container
 import json
-from db import Submission, TelegramConfirmation
+from db import Submission, TelegramConfirmation, TelegramTiming, container_parts
 from db import RepairImage, Notice, User
 import hmac
 from routing import settings
@@ -168,6 +168,8 @@ def submit(
     telegram_messages=None,
     confirmation=None,
     telegram_language="km",
+    telegram_arrivals=None,
+    bypass_cache=False,
 ):
     if source == "telegram":
         require(user.active and user.telegram and item is None)
@@ -236,6 +238,7 @@ def submit(
     photos = db.query(Photo).filter_by(inspection=item.id).all()
     seen = {p.sha for p in photos}
     paths = []
+    arrivals = {}
     try:
         storage.mkdir(exist_ok=True, parents=True)
         for index, data in enumerate(images):
@@ -256,6 +259,8 @@ def submit(
             )
             if source == "telegram":
                 photo.telegram_language = telegram_language
+                if telegram_arrivals is not None:
+                    arrivals[photo.id] = telegram_arrivals[index]
                 if telegram_messages:
                     photo.telegram_message_id = telegram_messages[index]
             path = storage / photo.id
@@ -265,6 +270,10 @@ def submit(
             db.add(photo)
         require(paths, "Duplicate evidence", 409)
         queue(db, item, user)
+        if bypass_cache:
+            item.bypass_cache = True
+        for photo_id, received in arrivals.items():
+            db.add(TelegramTiming(photo=photo_id, run=item.run, received_ms=received))
         sender = user.email
         if source == "telegram":
             sender = user.telegram_name or (
@@ -329,7 +338,12 @@ def report(db, item, shared=False):
     photos = db.query(Photo).filter_by(inspection=item.id).all()
     data["photos"] = [
         public(
-            p, "sha", "telegram_message_id", "telegram_language", "telegram_sent_run"
+            p,
+            "sha",
+            "telegram_message_id",
+            "telegram_language",
+            "telegram_sent_run",
+            "telegram_driver_run",
         )
         for p in photos
     ]
@@ -344,9 +358,22 @@ def report(db, item, shared=False):
     kind = (
         db.get(Vehicle, item.vehicle).kind
         if item.vehicle
-        else next(iter(kinds)) if len(kinds) == 1 else "UNKNOWN"
+        else next(iter(kinds))
+        if len(kinds) == 1
+        else "UNKNOWN"
     )
+    if kind == "CONTAINER":
+        data["part_names_km"] = {
+            code: part["km"] for code, part in container_parts.items()
+        }
     checks = {key: "NOT_VISIBLE" for key in catalog.get(kind, {})}
+    # Keep old reports on the checklist available when those photos were analyzed.
+    if (
+        kind == "CONTAINER"
+        and results
+        and all(r.get("catalog_version", 1) == 1 for r in results)
+    ):
+        checks = {k: v for k, v in checks.items() if container_parts[k]["id"] <= 27}
     for r in results:
         for c in r["components"]:
             key = c["code"]

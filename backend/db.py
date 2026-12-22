@@ -92,8 +92,15 @@ class Login(Base):
     __tablename__ = "sessions"
     id = Column(String(64), primary_key=True)
     user = Column(ForeignKey("users.id"), nullable=False)
-    expires = Column(BigInteger, nullable=False)
+    expires = Column(BigInteger, nullable=True)
     csrf = Column(String(64))
+
+    @classmethod
+    def valid(cls):
+        return cls.expires.is_(None) | (cls.expires > now())
+
+    def expired(self):
+        return self.expires is not None and self.expires <= now()
 
 
 class Vehicle(Base):
@@ -141,7 +148,7 @@ class Inspection(Base):
     bypass_cache = Column(Boolean, default=False)
 
     def ref(self):
-        return f'INS/{time.strftime("%y",time.gmtime(self.created))}-{self.id:06}'
+        return f"INS/{time.strftime('%y', time.gmtime(self.created))}-{self.id:06}"
 
 
 class Photo(Base):
@@ -153,6 +160,7 @@ class Photo(Base):
     telegram_message_id = Column(BigInteger)
     telegram_language = Column(String(2))
     telegram_sent_run = Column(String(32))
+    telegram_driver_run = Column(String(32))
     sha = Column(String(64), nullable=False)
     mime = Column(String(30))
     width = Column(Integer)
@@ -162,6 +170,37 @@ class Photo(Base):
     model = Column(String(150))
     duration_ms = Column(Integer)
     error = Column(String(160))
+
+
+class TelegramTiming(Base):
+    """UTC epoch milliseconds for the original upload and accepted replies."""
+
+    __tablename__ = "telegram_timings"
+    photo = Column(ForeignKey("photos.id", ondelete="CASCADE"), primary_key=True)
+    run = Column(String(32), nullable=False)
+    received_ms = Column(BigInteger, nullable=False)
+    image_ms = Column(BigInteger)
+    driver_start_ms = Column(BigInteger)
+    driver_ms = Column(BigInteger)
+
+    def durations(self):
+        def elapsed(start, end):
+            return (
+                end - start
+                if start is not None and end is not None and end >= start
+                else None
+            )
+
+        return dict(
+            combined=self.driver_start_ms is None,
+            image_ms=elapsed(self.received_ms, self.image_ms),
+            driver_send_ms=elapsed(self.driver_start_ms, self.driver_ms),
+            after_image_ms=elapsed(self.image_ms, self.driver_ms),
+            total_ms=elapsed(self.received_ms, self.driver_ms)
+            if self.image_ms is not None
+            else None,
+            accepted_ms=self.driver_ms,
+        )
 
 
 class Repair(Base):
@@ -228,12 +267,16 @@ def audit(db, user, action, item=None, note=""):
     )
 
 
+parts = json.loads(Path(__file__).with_name("components.json").read_text())
 catalog = {
-    kind: {kind + "_" + label.upper().replace(" ", "_"): label for label in labels}
-    for kind, labels in json.loads(
-        Path(__file__).with_name("components.json").read_text()
-    ).items()
+    kind: {row["code"]: row["en"] for row in rows} for kind, rows in parts.items()
 }
+container_parts = {row["code"]: row for row in parts["CONTAINER"]}
+for kind, rows in parts.items():
+    if len({row["id"] for row in rows}) != len(rows) or len(catalog[kind]) != len(rows):
+        raise ValueError(f"Duplicate {kind} component code or ID")
+    if any(row["id"] <= 0 or not row["code"].startswith(kind + "_") for row in rows):
+        raise ValueError(f"Invalid {kind} component")
 
 
 class Policy(Base):
@@ -350,3 +393,20 @@ class PushDelivery(Base):
     due = Column(BigInteger, default=now, nullable=False, index=True)
     attempts = Column(Integer, default=0, nullable=False)
     __table_args__ = (UniqueConstraint("session_id", "inspection"),)
+
+
+class TelegramActionSettings(Base):
+    __tablename__ = "telegram_action_settings"
+    id = Column(Integer, primary_key=True)
+    buttons = Column(JSON, nullable=False)
+
+
+class TelegramReply(Base):
+    __tablename__ = "telegram_replies"
+    id = Column(String(32), primary_key=True, default=uid)
+    photo = Column(ForeignKey("photos.id", ondelete="CASCADE"), nullable=False)
+    run = Column(String(32), nullable=False)
+    buttons = Column(JSON, nullable=False)
+    rating = Column(String(4))
+    retried = Column(Boolean, nullable=False, default=False)
+    __table_args__ = (UniqueConstraint("photo", "run"),)

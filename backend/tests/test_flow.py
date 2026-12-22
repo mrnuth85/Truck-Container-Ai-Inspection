@@ -17,7 +17,9 @@ def client(monkeypatch):
     Base.metadata.create_all(engine)
     monkeypatch.setattr(workflow, "dispatch", lambda item: None)
     monkeypatch.setattr(main, "dispatch", lambda item: None)
-    monkeypatch.setattr(main.cache, "incr", lambda key: 2)
+    monkeypatch.setattr(main.cache, "eval", lambda *args: 0)
+    from unittest.mock import MagicMock
+    monkeypatch.setattr(main.cache, "pipeline", MagicMock())
     monkeypatch.setattr(main.cache, "ping", lambda: True)
     with Session.begin() as db:
         db.add(
@@ -809,7 +811,7 @@ def test_bot_accounts(client, monkeypatch):
             await send(11, 1, "/start", kind="group")
             assert not answers
             await send(first, 2, name="original")
-            assert answers == [(first, "បានទទួលរូបថតហើយ។ សូមរង់ចាំបន្តិច។")]
+            assert answers == [(first, "✅ បានទទួលរូបថតហើយ។ កំពុងពិនិត្យការខូចខាត…")]
             with Session() as db:
                 ref = db.query(Inspection).one().ref()
             await send(22, 3, "/start")
@@ -824,7 +826,7 @@ def test_bot_accounts(client, monkeypatch):
             await send(22, 7, "STANDARD")
             before = len(answers)
             await send(22, 8)
-            assert len(answers) == before + 1 and answers[-1][1].startswith("Received.")
+            assert len(answers) == before + 1 and "Photo received" in answers[-1][1]
             with Session() as db:
                 second = (
                     db.query(Inspection).order_by(Inspection.id.desc()).first().ref()
@@ -915,6 +917,7 @@ def test_poll_batches_and_disable(monkeypatch):
                 second.set()
 
         async def updates(offset, **kwargs):
+            assert "callback_query" in kwargs["allowed_updates"]
             if offset == 3:
                 await asyncio.wait_for(second.wait(), 1)
             return [SimpleNamespace(update_id=offset or 1)]
@@ -1074,7 +1077,9 @@ def test_telegram_album_results(client, monkeypatch):
                 telegram_language="km",
                 telegram_message_id=11 + i,
                 sha=str(i),
-                result={"damages": damages} if damages is not None else None,
+                result={"vehicle_type": "TRUCK", "damages": damages}
+                if damages is not None
+                else None,
             )
             db.add(p)
             db.flush()
@@ -1095,7 +1100,10 @@ def test_telegram_album_results(client, monkeypatch):
     text = result["data"]["caption"]
     assert "១. កាងមុខប្រេះ · ធ្ងន់" in text and issue["recommendation"] in text
     assert "ទីតាំងមិនច្បាស់" in text and "purpose" not in text
+    assert "ហាមប្រើប្រាស់" in text
     assert "មិនឃើញ" in attempts[2][2]["data"]["caption"]
+    assert "អនុញ្ញាត" in attempts[2][2]["data"]["caption"]
+    assert "មិនទាន់អាចប្រើបានទេ" in attempts[3][2]["data"]["text"]
     assert "វិភាគមិនបាន" in attempts[3][2]["data"]["text"]
     image = Image.open(io.BytesIO(result["files"]["photo"][1]))
     assert image.size == (800, 600)
@@ -1159,7 +1167,8 @@ def test_telegram_request_language(monkeypatch):
     asyncio.run(check())
 
 
-def test_chat_upload_through_analysis_to_telegram(client, monkeypatch):
+@pytest.mark.parametrize("receipt_available", [True, False])
+def test_chat_upload_through_analysis_to_telegram(client, monkeypatch, receipt_available):
     import httpx, json
     from aiogram import Bot
     from aiogram.types import Update, Message
@@ -1174,6 +1183,8 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch):
 
     # Preserve the actual aiogram SendMessage awaitable and mock only transport.
     reply = AsyncMock(return_value=SimpleNamespace(message_id=94))
+    if not receipt_available:
+        reply.side_effect = TimeoutError
     monkeypatch.setattr(Bot, "__call__", reply)
     monkeypatch.setattr(
         jobs, "configuration", lambda db: (True, "12345:fake", None, "test")
@@ -1235,12 +1246,12 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch):
 
     def telegram(request):
         if request.url.path == "/bot12345:fake/deleteMessage":
-            assert calls == ["/bot12345:fake/sendPhoto"]
-            assert request.read() == b"chat_id=600&message_id=94"
+            assert b"message_id=94" in request.read()
             calls.append(request.url.path)
             return httpx.Response(200, json={"ok": True})
         assert request.url.path == "/bot12345:fake/sendPhoto"
         body = request.read()
+        assert "ផ្អាកការប្រើប្រាស់".encode() in body
         assert b"image/jpeg" in body and b'"message_id": 93' in body
         assert (
             "១. គម្របម៉ាស៊ីនកំពិត · មធ្យម".encode() in body
@@ -1261,10 +1272,19 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch):
         item = db.query(Inspection).one()
     jobs.analyze(item.id, item.run)
     reply.assert_awaited_once()
-    assert reply.await_args.args[0].text == ("បានទទួលរូបថតហើយ។ សូមរង់ចាំបន្តិច។")
-    assert calls == ["/bot12345:fake/sendPhoto", "/bot12345:fake/deleteMessage"]
+    assert "បានទទួលរូបថតហើយ" in reply.await_args.args[0].text
+    expected = ["/bot12345:fake/sendPhoto"]
+    if receipt_available:
+        expected.append("/bot12345:fake/deleteMessage")
+    assert calls == expected
     with Session() as db:
         assert db.get(Inspection, item.id).notified
+        timing = db.query(main.TelegramTiming).one()
+        assert timing.received_ms <= timing.image_ms == timing.driver_ms
+        assert timing.driver_start_ms is None
+        delivery = client.get(f"/api/inspections/{item.id}/photos/{timing.photo}/preview").json()["delivery"]
+        assert delivery == dict(timing.durations(), pending=False)
+        assert delivery["combined"] and delivery["total_ms"] == delivery["image_ms"]
 
 
 def test_delete_only_after_photo_and_retry_cleanup(client, monkeypatch):
@@ -1603,6 +1623,7 @@ def test_khmer_photo_preview(client):
         expected = annotated(photo, khmer=True)
     data = client.get(path).json()
     rows = data["findings"]
+    assert "ហាមប្រើប្រាស់" in data["driver_advice"]
     assert data["urgent"] and len(rows) == 7
     assert rows[0]["number"] == "១" and rows[0]["action"] == "ជួសជុល"
     assert rows[0]["located"] and not rows[1]["located"]
@@ -1839,3 +1860,264 @@ def test_notification_history_and_bulk_read(client):
     assert client.get(path).json()["unread"] == 1
     with Session() as db:
         assert not db.query(Notice).filter_by(message="Admin · hidden").one().seen
+
+
+def test_video_requests_stills_without_download_or_analysis(client, monkeypatch):
+    from aiogram import Bot
+    from aiogram.types import Update
+    from aiogram.fsm.storage.memory import MemoryStorage
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import bot
+
+    monkeypatch.setattr(bot.dp.fsm, "storage", MemoryStorage())
+    send, download = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(Bot, "__call__", send)
+    monkeypatch.setattr(Bot, "download", download)
+
+    async def run():
+        async with Bot(token="12345:" + "a" * 35) as tg:
+            for i, (kind, attrs) in enumerate(
+                [
+                    ("video", dict(duration=10, width=640, height=480)),
+                    ("video_note", dict(duration=8, length=480)),
+                    ("animation", dict(duration=4, width=600, height=400)),
+                    ("document", dict(mime_type="video/mp4")),
+                    ("document", dict(file_name="container.MOV")),
+                ],
+                1,
+            ):
+                msg = {
+                    "message_id": i,
+                    "date": 1700000000,
+                    "chat": {"id": 600, "type": "private"},
+                    "from": {"id": 600, "is_bot": False, "first_name": "Test"},
+                    kind: dict(file_id="abc", file_unique_id="z", **attrs),
+                }
+                await bot.dp.feed_update(
+                    tg, Update.model_validate(dict(update_id=i, message=msg))
+                )
+                assert "រូបថតច្បាស់" in send.await_args.args[0].text
+
+    asyncio.run(run())
+    assert send.await_count == 5
+    download.assert_not_awaited()
+    with Session() as db:
+        assert not db.query(Inspection).count()
+
+
+def test_telegram_timing_retry(client, monkeypatch):
+    from types import SimpleNamespace
+    from db import Photo, TelegramTiming
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import jobs
+
+    monkeypatch.setattr(jobs, "configuration", lambda db: (True, "fake", None, "test"))
+    clock = iter([5000, 35421])
+    monkeypatch.setattr(
+        jobs,
+        "time",
+        SimpleNamespace(time=lambda: 4.9, time_ns=lambda: next(clock) * 1000000),
+    )
+    sent = []
+
+    def image(*args):
+        sent.append("image")
+        return next(attempts)
+
+    attempts = iter([None, "sendPhoto"])
+    monkeypatch.setattr(jobs, "deliver", image)
+    with Session.begin() as db:
+        db.get(User, 1).telegram = "111"
+        item = Inspection(owner=1, source="telegram", status="AI_COMPLETED")
+        db.add(item)
+        db.flush()
+        photo = Photo(
+            inspection=item.id, source="telegram", sha="test", result={"damages": []}
+        )
+        db.add(photo)
+        db.flush()
+        db.add(TelegramTiming(photo=photo.id, run=item.run, received_ms=1000))
+    jobs.notify(item.id, item.run)
+    with Session() as db:
+        row = db.get(TelegramTiming, photo.id)
+        assert (
+            row.image_ms is None
+            and row.driver_ms is None
+            and row.durations()["total_ms"] is None
+        )
+    jobs.notify(item.id, item.run)
+    jobs.notify(item.id, item.run)
+    assert sent == ["image","image"]
+    with Session() as db:
+        row = db.get(TelegramTiming, photo.id)
+        assert row.durations() == dict(
+            combined=True,
+            image_ms=34421,
+            driver_send_ms=None,
+            after_image_ms=0,
+            total_ms=34421,
+            accepted_ms=35421,
+        )
+
+
+def test_result_buttons(client, monkeypatch):
+    import httpx, json
+    from db import Photo, storage
+    from telegram_actions import respond
+
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    import jobs, telegram_results
+
+    path = "/api/telegram/actions"
+    enabled = dict(good=True, bad=True, retry=True)
+    assert not any(client.get("/api/telegram").json()["actions"].values())
+    assert (
+        client.post(path, json=enabled, headers={"x-csrf": "wrong"}).status_code == 403
+    )
+    with Session.begin() as db:
+        db.add(
+            User(
+                email="viewer@example.org",
+                password=db.get(User, 1).password,
+                role="viewer",
+            )
+        )
+        db.get(User, 1).telegram = "321"
+        item = Inspection(owner=1, source="telegram", mode="FAST", status="PARTIAL")
+        db.add(item)
+        db.flush()
+        for mid in (10, 11):
+            photo = Photo(
+                inspection=item.id,
+                source="telegram",
+                telegram_message_id=mid,
+                telegram_language="en",
+                sha=str(mid),
+                result=dict(vehicle_type="TRUCK", damages=[]) if mid == 10 else None,
+            )
+            db.add(photo)
+            db.flush()
+            Image.new("RGB", (300, 200), "white").save(storage / photo.id, "JPEG")
+    assert sign("viewer").post(path, json=enabled).status_code == 403
+    assert client.post(path, json=enabled).json() == enabled
+    rows = []
+
+    def post(url, **kwargs):
+        rows.append(json.loads(kwargs["data"]["reply_markup"])["inline_keyboard"][0])
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(jobs, "configuration", lambda db: (True, "fake", None, "test"))
+    monkeypatch.setattr(telegram_results.telegram_client(), "post", post)
+    jobs.notify(item.id, item.run)
+    assert [len(row) for row in rows] == [3, 1]
+    good, bad, retry = [b["callback_data"] for b in rows[0]]
+    from bot import result_action
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    query = SimpleNamespace(
+        data=good,
+        from_user=SimpleNamespace(id=321),
+        message=SimpleNamespace(chat=SimpleNamespace(type="private", id=321)),
+        answer=AsyncMock(),
+    )
+    asyncio.run(result_action(query))
+    query.answer.assert_awaited_once_with("👍 Good · Saved")
+    query.message.chat.type = "group"
+    asyncio.run(result_action(query))
+    assert "Unavailable" in query.answer.await_args.args[0]
+    assert "Unavailable" in respond(good, 222)
+    for data in (good, good, bad):
+        assert "Saved" in respond(data, 321)
+    assert client.post(path, json=dict(enabled, retry=False)).is_success
+    assert "Unavailable" in respond(retry, 321)
+    assert client.post(path, json=enabled).is_success
+    assert "Analyzing" in respond(retry, 321)
+    assert "already" in respond(retry, 321)
+    assert client.get("/api/telegram").json()["action_totals"] == dict(
+        good=0, bad=1, retry=1
+    )
+    with Session.begin() as db:
+        new = db.query(Inspection).filter(Inspection.id != item.id).one()
+        assert new.bypass_cache and new.mode == "FAST"
+        assert (
+            db.query(Photo).filter_by(inspection=new.id).one().telegram_message_id == 10
+        )
+        db.get(Inspection, item.id).run = "new"
+    assert "Unavailable" in respond(good, 321)
+
+
+def test_remembered_session(client, monkeypatch):
+    import db, monitor, sign_in
+
+    c = TestClient(main.app)
+    creds = dict(email="admin@example.org", password="test-only-long")
+    response = c.post("/api/v1/auth/login", json=dict(creds, remember=True))
+    assert response.is_success
+    cookie = response.headers["set-cookie"]
+    assert f"Max-Age={sign_in.COOKIE_SECONDS}" in cookie
+    assert "HttpOnly" in cookie and "SameSite=strict" in cookie
+    sid = db.digest(c.cookies["sv"])
+    ordinary = db.digest(client.cookies["sv"])
+    with Session() as session:
+        assert session.get(db.Login, sid).expires is None
+        assert 28795 <= session.get(db.Login, ordinary).expires - db.now() <= 28800
+    later = db.now() + 730 * 86400
+    monkeypatch.setattr(db, "now", lambda: later)
+    assert client.get("/api/me").status_code == 401
+    assert monitor.revision(sid) and not monitor.revision(ordinary)
+    renewed = c.get("/api/me")
+    assert f"Max-Age={sign_in.COOKIE_SECONDS}" in renewed.headers["set-cookie"]
+    assert c.get("/api/sessions").json()[0]["expires"] is None
+    assert c.post("/api/logout").status_code == 403
+    assert c.post("/api/logout", headers={"x-csrf": renewed.json()["csrf"]}).is_success
+    assert not monitor.revision(sid)
+
+
+def test_remembered_session_revocation(client):
+    c = TestClient(main.app)
+    creds = dict(email="admin@example.org", password="test-only-long", remember=True)
+    assert c.post("/api/login", json=creds).is_success
+    key = next(
+        s["key"] for s in client.get("/api/sessions").json() if s["expires"] is None
+    )
+    assert client.delete("/api/sessions/" + key).is_success
+    assert c.get("/api/me").status_code == 401
+    assert c.post("/api/login", json=creds).is_success
+    assert client.put(
+        "/api/password", json=dict(old=creds["password"], password="changed-password")
+    ).is_success
+    assert c.get("/api/me").status_code == 401
+
+
+def test_login_cooldown(client, monkeypatch):
+    import sign_in
+    from db import digest
+
+    calls = []
+
+    def blocked(script, n, email, ip, *args):
+        calls.append((email, ip))
+        return 83
+
+    monkeypatch.setattr(main.cache, "eval", blocked)
+    monkeypatch.setenv("LOGIN_PROXY_HOST", "web")
+    monkeypatch.setattr(
+        sign_in.socket, "getaddrinfo", lambda *a: [(0, 0, 0, 0, ("10.2.0.1", 80))]
+    )
+    for peer, expected in [("10.2.0.1", "192.0.2.5"), ("10.2.0.2", "10.2.0.2")]:
+        c = TestClient(main.app, client=(peer, 3210))
+        r = c.post(
+            "/api/login",
+            json=dict(email=" ADMIN@example.org ", password="test-only-long"),
+            headers={"X-Forwarded-For": "192.0.2.5"},
+        )
+        assert r.status_code == 429 and r.headers["retry-after"] == "83"
+        assert "set-cookie" not in r.headers
+        assert calls[-1] == (
+            "sv:auth:email:" + digest("admin@example.org"),
+            "sv:auth:ip:" + digest(expected),
+        )

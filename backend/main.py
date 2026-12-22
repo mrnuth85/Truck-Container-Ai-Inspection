@@ -1,7 +1,9 @@
+import sign_in
 from telegram_config import configuration, verify_bot
+import telegram_actions
 import monitor
 import browser_push
-from db import PushDevice
+from db import PushDevice, TelegramTiming
 from db import TelegramConfig, uid
 from db import Reset
 from datetime import date
@@ -125,7 +127,7 @@ def redis_health():
 
 def current(req: Request, db=DB):
     login = db.get(Login, digest(req.cookies.get("sv", "")))
-    require(login and login.expires > now(), "Sign in required", 401)
+    require(login and not login.expired(), "Sign in required", 401)
     if req.method not in ("GET", "HEAD"):
         require(secrets.compare_digest(req.headers.get("x-csrf", ""), login.csrf))
     user = db.get(User, login.user)
@@ -150,15 +152,18 @@ class Credentials(BaseModel):
     password: str = Field(min_length=12, max_length=256)
 
 
+class SignIn(Credentials):
+    remember: bool = Field(default=False, strict=True)
+
+
+# Unknown and disabled accounts still perform the same password verification.
+DUMMY_PASSWORD = passwords.hash(secrets.token_urlsafe(32))
+
+
 @app.post("/api/login")
-def login(data: Credentials, req: Request, res: Response, db=DB):
+def login(data: SignIn, req: Request, res: Response, db=DB):
     email = data.email.strip().lower()
-    for value, limit in [(email, 8), (req.client.host, 60)]:
-        key = "sv:login:" + digest(value)
-        count = cache.incr(key)
-        if count == 1:
-            cache.expire(key, 300)
-        require(count <= limit, "Too many attempts. Try again in five minutes.", 429)
+    reservation = sign_in.reserve(cache, email, req)
     user = (
         db.query(User)
         .filter_by(email=email, active=True)
@@ -166,35 +171,31 @@ def login(data: Credentials, req: Request, res: Response, db=DB):
         .first()
     )
     try:
-        valid = user and passwords.verify(user.password, data.password)
+        valid = passwords.verify(user.password if user else DUMMY_PASSWORD, data.password)
     except VerificationError:
         valid = False
-    require(valid, "Invalid credentials", 401)
+    require(user and valid, "Invalid credentials", 401)
+    sign_in.release(cache, reservation)
     token = secrets.token_urlsafe(32)
     db.query(Login).filter(Login.expires < now()).delete()
     db.add(
         Login(
             id=digest(token),
             user=user.id,
-            expires=now() + 28800,
+            expires=None if data.remember else now() + sign_in.SESSION_SECONDS,
             csrf=secrets.token_hex(24),
         )
     )
     audit(db, user, "Sign in")
     db.commit()
-    res.set_cookie(
-        "sv",
-        token,
-        max_age=28800,
-        httponly=True,
-        samesite="strict",
-        secure=env.get("APP_ENV") == "production",
-    )
+    sign_in.set_cookie(res, token, data.remember)
     return {"ok": True}
 
 
 @app.get("/api/me")
-def me(req: Request, user=ME, db=DB):
+def me(req: Request, res: Response, user=ME, db=DB):
+    if req.state.login.expires is None:
+        sign_in.set_cookie(res, req.cookies["sv"], True)
     return dict(
         public(user, "password"),
         csrf=req.state.login.csrf,
@@ -666,9 +667,13 @@ def photo_preview(
             headers=headers,
         )
     response.headers.update(headers)
-    return dict(
-        failed=bool(photo.error) or item.status == "FAILED", **preview_findings(photo)
-    )
+    data = preview_findings(photo)
+    if user.role in ADMINS and photo.source == "telegram":
+        timing = db.get(TelegramTiming, pid)
+        if timing and timing.run == item.run:
+            data["delivery"] = timing.durations()
+            data["delivery"]["pending"] = photo.telegram_driver_run != item.run and not item.notified
+    return dict(failed=bool(photo.error) or item.status == "FAILED", **data)
 
 
 @app.get("/api/photos/{pid}")
@@ -1087,7 +1092,7 @@ def sessions(req: Request, user=ME, db=DB):
             "expires": s.expires,
             "key": digest(s.id),
         }
-        for s in db.query(Login).filter(Login.user == user.id, Login.expires > now())
+        for s in db.query(Login).filter(Login.user == user.id, Login.valid())
     ]
 
 
@@ -1206,6 +1211,17 @@ class BotSettings(BaseModel):
     enabled: bool = False
 
 
+@app.post("/api/telegram/actions")
+def save_actions(data: telegram_actions.Buttons, user=ADMIN, db=DB):
+    from db import TelegramActionSettings
+
+    buttons = data.model_dump()
+    db.merge(TelegramActionSettings(id=1, buttons=buttons))
+    audit(db, user, "Telegram actions saved", note=json.dumps(buttons))
+    db.commit()
+    return buttons
+
+
 @app.get("/api/telegram")
 def telegram_status(
     user=ADMIN,
@@ -1263,6 +1279,8 @@ def telegram_status(
     )
     return dict(
         enabled=enabled,
+        actions=telegram_actions.settings(db),
+        action_totals=telegram_actions.totals(db),
         configured=bool(token),
         username=username,
         state=state,
@@ -1327,7 +1345,7 @@ def telegram_photos(telegram: str, page: int = Query(1, ge=1), user=ADMIN, db=DB
                     "sha",
                     "telegram_message_id",
                     "telegram_language",
-                    "telegram_sent_run",
+                    "telegram_sent_run", "telegram_driver_run",
                 ),
                 ref=item.ref(),
                 created=item.created,
@@ -1503,7 +1521,7 @@ def images(id: int, user=ME, db=DB):
     item = item_for(db, user, id)
     return [
         public(
-            p, "sha", "telegram_message_id", "telegram_language", "telegram_sent_run"
+            p, "sha", "telegram_message_id", "telegram_language", "telegram_sent_run", "telegram_driver_run"
         )
         for p in db.query(Photo).filter_by(inspection=item.id)
     ]

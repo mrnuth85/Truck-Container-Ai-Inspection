@@ -5,7 +5,7 @@ import json
 from functools import lru_cache
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import create_async_engine
-from db import Inspection, Photo, Login, User, engine, now
+from db import Inspection, Photo, Login, User, engine
 from workflow import ADMINS
 
 
@@ -37,7 +37,7 @@ def query(id, session_id):
         .select_from(Inspection)
         .join(Login, Login.id == session_id)
         .join(User, User.id == Login.user)
-        .where(Inspection.id == id, Login.expires > now(), User.active.is_(True))
+        .where(Inspection.id == id, Login.valid(), User.active.is_(True))
     )
 
 

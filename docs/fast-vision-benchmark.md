@@ -131,3 +131,36 @@ The gateway returned an OmniRoute route-class header. Its model catalog lists vi
 The initial client logger only recognized priority, default, standard, flex and auto. It could not distinguish a missing tier from fast or other unrecognized values. The earlier streaming probes also omitted fast from their recognition list. Current logging distinguishes fast, unknown values and absent metadata, and records available proxy timing, retry and reasoning counters. Missing counters must not be interpreted as zero.
 
 To confirm #15, match the upstream transaction on 2026-12-21 around 12:22:57–12:23:18 UTC (19:22:57–19:23:18 UTC+7) by model and token counts. Check the actual forwarded request tier, upstream returned tier, selected reasoning effort, account retries and time to first content. No API key or photo is needed in a shared diagnostic excerpt.
+
+## Container catalog v2
+
+Six sequential, uncached requests used only synthetic drawings. Times include local image preparation, the remote request, validated results, Khmer caption and JPEG generation. Each successful run returned two boxes over the two drawn regions. The first two FAST aliases disagreed on handedness. The later prompt defines left and right from the doors looking inward. The two larger or mirrored FAST checks used that convention. These drawings cannot establish real-world accuracy.
+
+| Route and mode | Synthetic variant | Seconds to JPEG and caption |
+| --- | --- | ---: |
+| codex Astra FAST | 0 | 9.853 |
+| codex Astra Medium STANDARD, original schema | 1 | Timeout at 45 |
+| codex Astra Medium STANDARD, compact streamed schema | 1 | 30.107 |
+| cx Astra FAST | 0 | 3.885 |
+| cx Astra FAST | 1 | 16.527 |
+| cx Astra FAST | 2 | 3.577 |
+
+The slow cx call waited 14.164 seconds for response headers. Priority was requested and unconfirmed. No Telegram calls were made for these trials. The runs used evolving prompts and JPEG settings, so treat them as diagnostics. Two of three cx trials left time for Telegram within ten seconds.
+
+After normal operation, measure receipt through Telegram API acceptance with the following read-only command from the repository root.
+
+```sh
+docker compose logs --no-color bot worker notifications | docker compose exec -T api python fast_metrics.py
+```
+
+The worker total includes provider time. The log report covers single-photo FAST uploads. `image_total` ends at acceptance of the photo with its caption. `driver_request` measures the successful driver send attempt. `after_image` includes that attempt plus cleanup and any retry waits. `total` measures bot receipt through Telegram acceptance of the combined reply. For historical two-message uploads it ends with the driver message. New combined replies leave separate driver timing columns empty. The summary counts only complete, uncached results. Missing driver times display as dashes. Check failures separately.
+
+Container recreation removes old logs. Migration 0012 adds per-photo UTC epoch millisecond timestamps in MySQL for new Telegram uploads across modes, including albums. Reanalysis cannot overwrite the original timing. Text-only fallbacks never count as an accepted annotated image. The admin photo preview shows the current upload's breakdown. Phone display time is outside this measurement.
+
+For quality checks, use distinct, human-reviewed images across orientations, lighting, occlusion and uncommon hardware. Pair localized predictions one-to-one with reviewed defects at box intersection over union of at least 0.5. Track matched locations divided by reviewed visible defects, exact component matches divided by localized predictions, unknown parts and unlocalized defects separately. Record disagreements on severity and side. Never count inaccessible or hidden components as confirmed intact.
+
+### First post-deployment single-photo check
+
+The first live Khmer FAST upload on the cx GPT-6.3 route produced 17 boxed findings and a successful Telegram sendPhoto. The elapsed time was 24.625 s. Intake through worker start took 2.652 s, worker processing took 20.022 s, notification queueing took 0.043 s, and rendering plus delivery took 1.908 s. Within worker time the one uncached request took 19.953 s, including 12.793 s until headers and 7.156 s receiving the response. Priority remained unconfirmed. With the other stages unchanged the provider would have needed to finish within 5.328 s. A single result cannot establish a percentile or validate the classifications.
+
+For a local baseline run `python3 scripts/score_findings.py < /private/path/corrections.jsonl` on the administrator correction export, stored outside the repository. The script compares initial predictions with the last review per photo, deduplicates by image hash and includes rows with at least one container code. It greedily pairs the highest-overlap boxes first. These are review-agreement metrics on localized findings. Unboxed entries are counted separately. Empty denominators produce null. A representative independently reviewed set is needed to establish accuracy on new photos.
