@@ -1,0 +1,23 @@
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.sqlite*
+*.log
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+node_modules/
+.next/
+out/
+storage/
+backups/
+*.tsbuildinfo
+.DS_Store
+.test-ssr.cjs
+
+# Machine-specific Wi-Fi binding
+docker-compose.override.yml

@@ -1,0 +1,39 @@
+@layer theme, base, components, utilities;
+@import 'tailwindcss/theme.css' layer(theme);
+@import 'tailwindcss/utilities.css' layer(utilities);
+@import 'tw-animate-css';
+@custom-variant dark (&:where([data-dark=true], [data-dark=true] *));
+
+@theme inline {
+  --color-background: var(--paper);
+  --color-foreground: var(--ink);
+  --color-card: var(--paper);
+  --color-card-foreground: var(--ink);
+  --color-primary: var(--primary);
+  --color-primary-foreground: #fff;
+  --color-secondary: var(--bg);
+  --color-secondary-foreground: var(--ink);
+  --color-accent: var(--light);
+  --color-accent-foreground: var(--accent);
+  --color-muted: var(--bg);
+  --color-muted-foreground: var(--sub);
+  --color-border: var(--line);
+  --color-input: var(--line);
+  --color-ring: var(--accent);
+  --color-destructive: #cf3042;
+}
+@layer base {
+  *,
+  ::before,
+  ::after {
+    border: 0 solid var(--line);
+  }
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+    background: transparent;
+  }
+}
