@@ -2,13 +2,13 @@
 
 Inspect vehicle photos from a browser or Telegram, review annotated damage and Khmer or English findings, and export inspection reports. This guide runs the application locally with Docker and **reuses your existing MySQL and Redis containers**.
 
-[Install](#1-prepare-docker) · [Database and Redis](#2-choose-your-database-setup) · [First login](#3-start-and-verify) · [AI providers](#4-configure-a-vision-provider) · [Telegram](#5-connect-the-telegram-bot) · [Troubleshooting](#troubleshooting)
+[Deploy on a VPS using port 8087](docs/vps-8087.md) · [Local install](#1-prepare-docker) · [Database and Redis](#2-choose-your-database-setup) · [First login](#3-start-and-verify) · [AI providers](#4-configure-a-vision-provider) · [Telegram](#5-connect-the-telegram-bot) · [Troubleshooting](#troubleshooting)
 
 > **Already installed?** Start Docker and double-click `Start.command` on macOS. Keep your existing `.env`. Open [localhost:8087](http://localhost:8087) after verification finishes.
 
 ## 1. Prepare Docker
 
-Use Docker Desktop on macOS or Docker Engine with Compose v2.24+ on Linux. The terminal scripts use a POSIX shell, Bash, curl and lsof. Docker builds the Python backend and Node frontend. The first build needs internet access. Use a GitHub account with read access to this private repository.
+Use Docker Desktop on macOS or Docker Engine with Compose v2.24+ on Linux. The terminal scripts use a POSIX shell, Bash, curl and lsof. Docker builds the Python backend and Node frontend. The first build needs internet access. Install Git to clone the repository.
 
 ```sh
 git clone https://github.com/mrtimdev/sv-ai-damage-inspector.git
@@ -171,7 +171,7 @@ Polling works from a local Docker installation with outbound internet access. It
 
 5. Expect **one reply per unique photo**. The annotated JPEG includes driver guidance and the numbered AI findings in its caption. A temporary receipt appears during processing and is removed after the last result for the upload is sent. Open **Telegram bot → Recent uploads** for the full report.
 
-**Telegram photo screening** runs inside the configured vision request in every mode. The provider sees the image and normal charges may apply. Use HTTPS for confidential uploads. The bot accepts identifiable vehicles, trailers, shipping containers and relevant close-ups. Inappropriate, unrelated or unverifiable images receive a private Khmer warning without action buttons. Only approved photos can appear in group messages, Quick View or shared reports, including in mixed albums. Older Telegram images without a screening decision are also excluded from these links. Originals remain in private inspection storage. AI screening can make mistakes and does not ban accounts.
+**Telegram photo screening** runs inside the configured vision request in every mode. The provider sees the image and normal charges may apply. Use HTTPS for confidential uploads. The bot accepts identifiable vehicles, trailers, shipping containers and relevant close-ups. Inappropriate, unrelated or unverifiable images receive a private Khmer warning without action buttons. When group delivery is enabled, unrelated photos are also posted with a Khmer warning and sender name. Inappropriate and unverified images stay private. Only approved photos appear in Quick View or shared reports, including in mixed albums. Older Telegram images without a screening decision are also excluded from these links. Originals remain in private inspection storage. AI screening can make mistakes and does not ban accounts.
 
 Each finding has a number, severity label and color. 🛑 marks critical damage, 🔶 major, 🟡 moderate, 🔵 minor and ◻️ unknown. The image and Quick View include all findings. Telegram captions display up to five numbered findings with severity icons and advice. Priority goes to critical, major and safety-flagged findings. Quick View includes the rest.
 
@@ -183,14 +183,14 @@ Serious damage or a safety warning triggers **Do not use**. Other concerns requi
 
 1. Add your bot to a trusted group or supergroup. Allow it to send photos.
 2. In **Telegram bot → Inspection group**, enter the negative numeric chat ID. **Check access** verifies the group name, membership and permissions without posting.
-3. Turn on **Send annotated results only** and choose **Save group**. The group receives the same annotated JPEG and AI caption as the submitter in one standalone photo message per successfully analyzed photo. The group caption shows the sender’s Telegram display name below the inspection reference, falling back to their @username if needed. A second line shows the submission time in Cambodia (UTC+7), for example `Tue, Dec 22 11:20 AM`. The original message and reply preview are excluded. Quick View still gives link holders access to the inspection photos.
-4. The group receives every completed Telegram photo result regardless of damage type or severity, including photos with no visible damage. For a partially successful album, only successful photos are posted after analysis finishes. Temporary confirmations, failure notices and private feedback controls stay in the sender’s chat.
+3. Turn on **Send results and unrelated photo warnings** and choose **Save group**. The group receives the same annotated JPEG and AI caption as the submitter in one standalone photo message per successfully analyzed photo. The group caption shows the sender’s Telegram display name below the inspection reference, falling back to their @username if needed. A second line shows the submission time in Cambodia (UTC+7), for example `Tue, Dec 22 11:20 AM`. The original message and reply preview are excluded. Quick View still gives link holders access to the inspection photos.
+4. The group receives every completed Telegram photo result regardless of damage type or severity, including photos with no visible damage. After the private warning, each unrelated photo is posted with a Khmer warning and no Quick View link. This includes unrelated photos in mixed albums. Use a trusted group because unrelated images may include personal information. Temporary confirmations, failure notices and private feedback controls stay in the sender’s chat.
 
 Web uploads and historical inspections are excluded. Retrying an already delivered photo does not repeat its group message. The panel shows results sent and errors for the current configuration. The worker retries transient failures via the 30-second recovery task. Pausing or switching groups cancels outstanding deliveries for the old configuration. A changed bot must be verified and saved again.
 
 ### Sender and group Quick View
 
-For a permanent public hostname, point your HTTPS reverse proxy at the dedicated Docker origin `http://web:8090` on the viewer network. Keep dashboard port 80 private. Set `TELEGRAM_QUICK_VIEW_URL` to that HTTPS origin and recreate the notification worker. If absent, the app uses `TELEGRAM_PUBLIC_BASE_URL` when configured for HTTPS. A private IPv4 HTTP origin is supported for trusted Wi-Fi tests only. HTTP exposes the link and photos to network observers. Do not use localhost for phone links.
+For a permanent public hostname, point your HTTPS reverse proxy at the dedicated Docker origin `http://web:8090` on the viewer network. Keep dashboard port 80 private. Set `TELEGRAM_QUICK_VIEW_URL` to that HTTPS origin and recreate the notification worker. If absent, the app uses `TELEGRAM_PUBLIC_BASE_URL` when configured for HTTPS. A private IPv4 HTTP origin is supported for trusted Wi-Fi tests only. For an intentional public HTTP exception, set both `TELEGRAM_QUICK_VIEW_URL` and `TELEGRAM_QUICK_VIEW_HTTP_ORIGIN` to the same exact `http://IPv4:port` origin. HTTP exposes the link and photos to network observers. Do not use localhost for phone links.
 
 For temporary mobile testing, add both lines to the local `.env` and run `docker compose up -d --build` after building the backend with `docker compose build setup`.
 
@@ -263,6 +263,16 @@ The same-origin WebSocket at `/api/admin/live` checks the current session and co
 ## Administrator guide
 
 - Add users in Users. The first admin has full access. Administrators manage non-admin users. Inspectors and drivers see their own inspections. Supervisors, technicians and viewers see records within their department. The empty department is a shared group. Set department names before granting access.
+
+### Trash and recovery
+
+Admins can select rows in **Recent submissions** or **Inspections** and choose **Move to Trash**. The header checkbox selects eligible rows on the current page. Wait for active analysis and PDF generation to finish first.
+
+Open **Administration → Trash** to select records, review their references and confirm **Restore** or **Delete permanently**. Automatic deletion is off by default. Restoring brings back photos and findings and may resume queued work. Issue new sharing links after restoring. Old links stay revoked.
+
+Admins can enable **Auto-delete after 30 days** on the Trash page. The deadline is 30 full days from when the inspection entered Trash, including existing records. The page shows remaining days rounded up and the deadline in Phnom Penh time. A worker checks every five minutes, processing up to 50 records per run. During the last 72 hours, each active admin receives one reminder per inspection in **Notifications → Updates**. Open the reminder to review that inspection in Trash. Restore a record before its deadline to keep it. Moving it back to Trash starts a fresh countdown. Disabling auto-delete pauses cleanup without changing the original dates.
+
+Permanent deletion removes the records and associated files. Audit history and messages already delivered to Telegram remain. Inspections permanently deleted before Trash was added cannot be restored here.
 
 ## Inspection and review
 

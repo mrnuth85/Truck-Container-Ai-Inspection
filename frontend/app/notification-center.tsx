@@ -5,6 +5,7 @@ import { Input } from '../components/ui/input';
 import { useEffect, useState } from 'react';
 import {
   BellRing,
+  AlarmClock,
   Check,
   CheckCheck,
   CircleAlert,
@@ -21,6 +22,18 @@ import { api, Row, date, label } from './api';
 
 export function noticeInfo(message: string, km = false) {
   const parts = message.split(' · ');
+  if (parts[0] === 'Trash' && parts.length === 3) {
+    const deadline = Number(parts[2]);
+    const days = Math.max(0, Math.ceil((deadline - Date.now() / 1000) / 86400));
+    return {
+      group: 'updates', kind: 'trash', Icon: AlarmClock,
+      title: km ? 'ជិតដល់ពេលលុបជាអចិន្ត្រៃយ៍' : 'Permanent deletion approaching',
+      source: days === 0 ? (km ? 'ដល់ពេលលុប' : 'Due now')
+        : km ? `នៅសល់ ${days} ថ្ងៃ` : `${days} ${days === 1 ? 'day' : 'days'} left`,
+      ref: parts[1],
+      sender: (km ? 'ស្ដារពីធុងសំរាមមុន ' : 'Restore from Trash before ') + date(deadline),
+    };
+  }
   if (parts[0] === 'Admin' && parts.length >= 4) {
     const [, action, ref, source, ...name] = parts;
     const telegram = source === 'Telegram';

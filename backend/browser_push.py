@@ -188,6 +188,9 @@ def deliver(inspection=None):
             job.attempts += 1
             job.due = now() + 30
             item = db.get(Inspection, job.inspection)
+            if not item:
+                db.delete(job)
+                continue
             payload = dict(id=item.id, ref=item.ref(), source=item.source)
             secret = db.get(PushKey, 1).secret
         status = send(device, secret, payload)

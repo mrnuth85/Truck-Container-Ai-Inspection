@@ -138,6 +138,18 @@ def schedule(pid):
         logging.warning("Group dispatch deferred for photo %s", pid)
 
 
+def queue_warning(db, photo):
+    # Only queue newly acknowledged rejections, never backfill historical uploads.
+    if photo.error != "UnrelatedPhoto" or photo.result:
+        return False
+    row = db.get(GroupDelivery, photo.id)
+    if not row or row.flagged or row.forwarded or row.error != "UnrelatedPhoto":
+        return False
+    row.error = None
+    row.due = now()
+    return True
+
+
 def pending(db):
     return [
         pid
@@ -147,9 +159,15 @@ def pending(db):
         .filter(
             GroupDelivery.due <= now(),
             GroupDelivery.flagged.is_(None),
-            Inspection.status.in_(RESULT_STATUSES),
-            Photo.error.is_(None),
-            Photo.result["telegram_screen"].as_string() == "allow",
+            (
+                Inspection.status.in_(RESULT_STATUSES)
+                & Photo.error.is_(None)
+                & (Photo.result["telegram_screen"].as_string() == "allow")
+            ) | (
+                Inspection.status.in_(("FAILED", "PARTIAL"))
+                & (Photo.error == "UnrelatedPhoto")
+                & (Photo.telegram_sent_run == Inspection.run)
+            ),
         )
         .order_by(GroupDelivery.due)
         .limit(100)
@@ -172,7 +190,20 @@ def group_fields(item, photo, user, viewer):
     from telegram_results import caption
 
     sender = sender_name(user)
-    text = caption(photo, item.ref(), sender=sender, submitted_at=item.created)
+    if photo.error == "UnrelatedPhoto":
+        from datetime import datetime, timedelta, timezone
+        from telegram_screening import WARNINGS
+
+        local = datetime.fromtimestamp(item.created, timezone(timedelta(hours=7)))
+        text = (
+            f"#{item.ref()}\n👤 អ្នកផ្ញើ · {sender}\n🕒 {local:%d/%m/%Y %H:%M}\n\n"
+            "⚠️ ការព្រមានអំពីការបំពានលើគោលការណ៍ផ្ញើរូបភាព\n"
+            + WARNINGS["UnrelatedPhoto"].removeprefix("⚠️ ")
+            + "\nសូមផ្ញើតែរូបថតរថយន្ត ឬទូកុងតឺន័រសម្រាប់ការត្រួតពិនិត្យប៉ុណ្ណោះ។"
+        )
+        viewer = None
+    else:
+        text = caption(photo, item.ref(), sender=sender, submitted_at=item.created)
     reference = text.splitlines()[0]
     # A single code entity prevents Telegram from linking the hashtag or numeric suffix.
     entities = [{"type": "code", "offset": 0, "length": len(reference.encode("utf-16-le")) // 2}]
@@ -210,7 +241,14 @@ def deliver(pid, *, recover_skipped=False):
         photo = db.get(Photo, pid)
         item = db.get(Inspection, photo.inspection)
         # Also guard redelivered tasks and the periodic recovery worker.
-        if item.status not in RESULT_STATUSES or not approved(photo):
+        if not item:
+            return
+        warning = (
+            not recover_skipped and item.status in ("FAILED", "PARTIAL")
+            and photo.error == "UnrelatedPhoto" and not photo.result
+            and photo.telegram_sent_run == item.run
+        )
+        if not warning and (item.status not in RESULT_STATUSES or not approved(photo)):
             return
         user = db.get(User, item.owner)
         enabled, token, _, _ = configuration(db)
@@ -233,8 +271,8 @@ def deliver(pid, *, recover_skipped=False):
             row.error = None
             return
         method = "sendPhoto"
-        viewer = quick_view.button(db, item, photo)
-        if not viewer and env.get("TELEGRAM_QUICK_VIEW_URL") == "quick-tunnel" and row.attempts < 5:
+        viewer = None if warning else quick_view.button(db, item, photo)
+        if not warning and not viewer and env.get("TELEGRAM_QUICK_VIEW_URL") == "quick-tunnel" and row.attempts < 5:
             row.attempts += 1
             row.error = "Quick View tunnel unavailable"
             row.due = now() + 15
@@ -243,7 +281,7 @@ def deliver(pid, *, recover_skipped=False):
         delay = 0
         code = 0
         try:
-            # Render exactly the submitter's result. Never fall back to the source file.
+            # Without findings this re-encodes the warning photo without EXIF or boxes.
             jpeg = annotated(photo)
             response = telegram_client().post(
                 f"https://api.telegram.org/bot{token}/{method}",

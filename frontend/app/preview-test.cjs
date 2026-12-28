@@ -19,7 +19,7 @@ const {pages,readRoute,routePath}=require('./routes')
 for (const p of [...pages,'inspections/17','inspections/new','telegram/accounts/123']) {
   assert.equal(routePath(readRoute('/'+p,true,true)), '/'+p)
 }
-for(const p of ['vehicles','users','telegram/accounts/123','inspections/new','inspections/bad']){
+for(const p of ['trash','vehicles','users','telegram/accounts/123','inspections/new','inspections/bad']){
   assert.equal(routePath(readRoute('/'+p,false,false)), '/inspections')
 }
 const Photo=require('./inspection-photo').default
@@ -213,8 +213,10 @@ console.log('Bilingual login, default session and retry timer passed')
 const GroupSettings=require('./telegram-group').default
 const group={chat:'-1234',title:'Fleet',enabled:true,alerts:true,forwarded:3,flagged:1,errors:0,focus:[]}
 const groupHTML=render(GroupSettings,{group,km:false,connected:true})
-for(const value of ['Fleet','Results on','-1234','Send annotated results only','1 result sent','Every completed Telegram photo result','Check access','Save group'])assert.ok(groupHTML.includes(value))
-assert.match(render(GroupSettings,{group,km:true,connected:false}),/បានផ្អាក/)
+for(const value of ['Fleet','Results on','-1234','Send results and unrelated photo warnings','Inappropriate and unverified images stay private.','1 result sent','Every completed Telegram photo result','Check access','Save group'])assert.ok(groupHTML.includes(value))
+const groupKM=render(GroupSettings,{group,km:true,connected:false})
+assert.match(groupKM,/បានផ្អាក/)
+assert.match(groupKM,/ផ្ញើលទ្ធផល និងការព្រមានអំពីរូបភាពមិនពាក់ព័ន្ធ/)
 console.log('Telegram group controls passed')
 const quickMarkup=render(require('./inspection-photo').default,{item:{quick:true,ref:'INS/test',photo_ids:['a','b'],selected:'b'},km:false})
 assert.match(quickMarkup,/Quick View/)
@@ -230,3 +232,32 @@ assert.match(limits,/aria-pressed="true"[^>]*>5</)
 assert.match(render(UploadLimit,{limit:12,km:true}),/value="12"/)
 assert.match(render(Report,{item:{...item,driver_cleared:true,status:"APPROVED"},user}),/✅ Inspector cleared/)
 console.log('Admin upload presets, custom value and driver clearance passed')
+const selectionFeed = render(ActivityFeed,feed)
+assert.match(selectionFeed,/Select all visible inspections/)
+assert.match(selectionFeed,/Move to Trash/)
+assert.equal((selectionFeed.match(/role="checkbox"/g)||[]).length,feed.snapshot.items.length+1)
+const {TrashList}=require('./trash')
+const trashProps={km:false,page:1,data:{items:[{...item,sender:'Test sender',deleted_by:'Admin',deleted_at:item.created}],total:21}}
+const trashMarkup=render(TrashList,trashProps)
+for(const text of ['Restore','Delete permanently','Test sender','Deleted by Admin','Select '+item.ref,'Next']) assert.ok(trashMarkup.includes(text),text)
+assert.match(render(TrashList,{...trashProps,km:true}),/ស្ដារឡើងវិញ/)
+assert.match(render(TrashList,{...trashProps,data:{items:[],total:0}}),/Trash is empty/)
+console.log('Admin Trash navigation, actions, pagination, Khmer and empty state passed')
+assert.match(trashMarkup,/Auto-delete after 30 days/)
+assert.doesNotMatch(trashMarkup,/days left|Due for deletion/)
+const expiryMarkup = (km=false)=>render(TrashList,{...trashProps,km,data:{auto_delete:true,total:3,
+  items:[30,1,0].map((days_left,id)=>({...item,id,days_left,deleted_at:item.created,purge_at:item.created+2592000}))}})
+assert.match(expiryMarkup(),/30 days left/)
+assert.match(expiryMarkup(),/1 day left/)
+assert.match(expiryMarkup(),/Due for deletion/)
+assert.match(expiryMarkup(true),/នៅសល់ 30 ថ្ងៃ/)
+const trashWarning = {...sampleNotice, message:'Trash · INS/26-000025 · '+(Math.floor(Date.now()/1000)+259200)}
+assert.equal(noticeInfo(trashWarning.message).group,'updates')
+assert.equal(noticeInfo(trashWarning.message).source,'3 days left')
+assert.match(render(NotificationCenter,{rows:[trashWarning],km:false}),/Restore from Trash before/)
+assert.match(render(NotificationCenter,{rows:[trashWarning],km:true}),/នៅសល់ 3 ថ្ងៃ/)
+assert.equal(routePath(readRoute('/trash/25',true,true)), '/trash/25')
+assert.equal(routePath(readRoute('/trash/25',false,true)), '/inspections')
+assert.match(render(TrashList,{...trashProps,showAll:()=>{}}),/Show all Trash/)
+assert.match(render(TrashList,{...trashProps,showAll:()=>{},data:{items:[],total:0}}),/no longer in Trash/)
+console.log('Trash reminders and admin-only inspection links passed')

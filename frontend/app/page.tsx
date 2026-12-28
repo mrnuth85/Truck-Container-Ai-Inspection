@@ -1,6 +1,8 @@
 'use client';
+import { useInspectionSelection } from './inspection-selection';
 import { SignIn } from './sign-in';
-import { Menu, PanelLeft, ChevronRight, UploadCloud } from 'lucide-react';
+import Trash from "./trash";
+import { Trash2, Menu, PanelLeft, ChevronRight, UploadCloud } from 'lucide-react';
 import { Sheet, SheetContent, SheetTrigger, SheetTitle, SheetDescription } from '../components/ui/sheet';
 import { Avatar, AvatarFallback } from '../components/ui/avatar';
 import { Separator } from '../components/ui/separator';
@@ -52,6 +54,7 @@ const tabs = {
   telegram: ['Telegram bot', 'បូត Telegram', Send],
   'ai-providers': ['AI providers', 'អ្នកផ្តល់ AI', Settings],
   performance: ['Performance', 'ប្រសិទ្ធភាព', Activity],
+  trash: ['Trash', 'ធុងសំរាម', Trash2],
   users: ['Users', 'អ្នកប្រើប្រាស់', Users],
   'audit-log': ['Audit log', 'កំណត់ហេតុ', ShieldCheck],
 } as const;
@@ -99,6 +102,8 @@ export default function Page() {
   }, [adding, create, user?.id]);
   const refresh = () => setRev((x) => x + 1);
   const admin = ['admin', 'administrator'].includes(user?.role);
+  const selection = useInspectionSelection(admin ? list.items : [],
+    JSON.stringify([user?.id, tab, id, create, page, query, status]), km, refresh);
   const liveAdmin = useLiveAdmin(admin);
   const listRevision = tab === 'inspections' && !id ? liveAdmin.revision : 0;
   const edit = admin || ['inspector', 'supervisor', 'driver'].includes(user?.role);
@@ -156,7 +161,7 @@ export default function Page() {
     run(init).finally(() => setLoading(false));
   }, []);
   useEffect(() => {
-    if (!user || tab === 'monitor' || tab === 'telegram' || tab === 'fleet-reports' || create) return;
+    if (!user || tab === 'trash' || tab === 'monitor' || tab === 'telegram' || tab === 'fleet-reports' || create) return;
     let live = true;
     const timer = setTimeout(async () => {
       try {
@@ -173,6 +178,7 @@ export default function Page() {
           );
           if (live) {
             if (id) setDetail(result);
+            else if (!result.items.length && page > 1) setPage(Math.max(1, Math.ceil(result.total / 20)));
             else setList(result);
           }
         } else {
@@ -459,6 +465,7 @@ export default function Page() {
           </span>
           <Account
             pageTitle={detail?.ref || title}
+            openTrash={inspection => navigate('/trash/' + inspection)}
             km={km}
             adminId={admin ? user.id : undefined}
             revision={admin ? liveAdmin.revision : undefined}
@@ -550,6 +557,8 @@ export default function Page() {
           <Monitor {...liveAdmin} km={km} open={open} navigate={navigate} />
         ) : tab === 'fleet-reports' ? (
           <Analytics run={run} />
+        ) : tab === 'trash' && admin ? (
+          <Trash key={route.trashId} km={km} inspection={route.trashId} showAll={() => navigate('/trash')} />
         ) : tab !== 'inspections' ? (
           <Admin key={tab} tab={tab as AdminPage} rows={data} run={run} refresh={refresh} user={user} />
         ) : id ? (
@@ -626,6 +635,7 @@ export default function Page() {
                     </NativeSelect>
                   </div>
                 </div>
+                {admin && selection.toolbar}
                 <div className="scroll">
                   <Table>
                     <TableHeader>
@@ -640,15 +650,20 @@ export default function Page() {
                           tr('Status', 'ស្ថានភាព'),
                           '',
                         ].map((x) => (
-                          <TableHead key={x}>{x}</TableHead>
+                          <TableHead key={x}>{admin && x === tr('Photo', 'រូបថត') ? (
+                            <span className="selectPhoto">{selection.header}{x}</span>
+                          ) : x}</TableHead>
                         ))}
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {list.items.map((i: Row) => (
-                        <TableRow key={i.id}>
+                        <TableRow key={i.id} data-selected={admin && selection.selected(i)}>
                           <TableCell>
-                            <InspectionPhoto item={i} km={km} />
+                            <div className="selectPhoto">
+                              {admin && selection.checkbox(i)}
+                              <InspectionPhoto item={i} km={km} />
+                            </div>
                           </TableCell>
                           <TableCell>
                             <Button asChild variant="link">

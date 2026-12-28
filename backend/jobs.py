@@ -24,6 +24,7 @@ app.conf.update(
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
     task_routes={
+        "jobs.cleanup_trash": {"queue": "sv.exports"},
         "jobs.export_pdf": {"queue": "sv.exports"},
         "jobs.prepare_reply": {"queue": "sv.notifications"},
         "jobs.browser_alerts": {"queue": "sv.notifications"},
@@ -31,8 +32,22 @@ app.conf.update(
         "jobs.notify": {"queue": "sv.notifications"},
         "jobs.recover": {"queue": "sv.notifications"},
     },
-    beat_schedule={"recover": {"task": "jobs.recover", "schedule": 30.0}},
+    beat_schedule={
+        "recover": {"task": "jobs.recover", "schedule": 30.0},
+        "cleanup-trash": {"task": "jobs.cleanup_trash", "schedule": 300.0},
+    },
 )
+
+
+@app.task
+def cleanup_trash():
+    from inspection_delete import purge_expired, remind_expiring
+
+    with Session() as db:
+        deleted = purge_expired(db)
+    with Session.begin() as db:
+        remind_expiring(db)
+    return deleted
 
 
 @app.task
@@ -151,7 +166,7 @@ def recover():
         ).update({"status": "queued"})
         exports = [
             j.id
-            for j in db.query(Export)
+            for j in db.query(Export).join(Inspection, Inspection.id == Export.inspection)
             .filter(Export.status == "queued", Export.updated < now() - 30)
             .limit(50)
         ]
@@ -249,6 +264,7 @@ def notify(id, run):
                 db.rollback()
                 return
             photo.telegram_sent_run = run
+            warn_group = telegram_group.queue_warning(db, photo)
             receipt = db.get(TelegramConfirmation, id) if last else None
             cleanup = (
                 receipt is not None
@@ -260,6 +276,8 @@ def notify(id, run):
             photo.telegram_driver_run = run
             if last:
                 item.notified = True
+        if warn_group:
+            telegram_group.schedule(photo.id)
         if cleanup:
             cleanup_confirmation(id)
         if last:

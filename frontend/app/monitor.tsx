@@ -1,3 +1,4 @@
+import { useInspectionSelection } from './inspection-selection';
 import { Card, CardTitle } from '../components/ui/card';
 import { Input } from '../components/ui/input';
 import { NativeSelect, NativeSelectOption } from '../components/ui/native-select';
@@ -86,10 +87,12 @@ type Props = {
   km: boolean;
   state: string;
   revision: number;
+  refresh?: () => void;
   open: (n: number) => void;
   navigate: (path: string) => void;
 };
 export default function Monitor({ km, state, revision, open, navigate }: Props) {
+  const [reload, setReload] = useState(0);
   const [snapshot, setSnapshot] = useState<Row>();
   const [failed, setFailed] = useState(false);
   const [source, setSource] = useState('');
@@ -109,7 +112,7 @@ export default function Monitor({ km, state, revision, open, navigate }: Props) 
     return () => {
       active = false;
     };
-  }, [revision]);
+  }, [revision, reload]);
   const t = (a: string, b: string) => (km ? b : a);
   if (!snapshot)
     return (
@@ -120,12 +123,13 @@ export default function Monitor({ km, state, revision, open, navigate }: Props) 
       </p>
     );
   return (
-    <ActivityFeed {...{ snapshot, km, state, failed, open, navigate, source, setSource, query, setQuery }} />
+    <ActivityFeed refresh={() => setReload(n => n + 1)} {...{ snapshot, km, state, failed, open, navigate, source, setSource, query, setQuery }} />
   );
 }
 
 export function ActivityFeed({
   snapshot: s,
+  refresh,
   km,
   state,
   failed,
@@ -152,6 +156,7 @@ export function ActivityFeed({
         .toLowerCase()
         .includes(query.trim().replace(/^@/, '').toLowerCase()),
   );
+  const selection = useInspectionSelection(rows, JSON.stringify([source, query]), km, refresh || (() => {}));
   const hourly: number[] = s.hourly;
   const peak = Math.max(1, ...hourly);
   const live = state === 'live' && !failed;
@@ -280,6 +285,7 @@ export function ActivityFeed({
               </NativeSelect>
             </div>
           </div>
+          {selection.toolbar}
           {rows.map((i: Row) => {
             const tg = i.telegram_submitter;
             const sender = (
@@ -296,8 +302,11 @@ export function ActivityFeed({
               </>
             );
             return (
-              <div key={i.id} className="liveRow">
-                <InspectionPhoto item={i} km={km} />
+              <div key={i.id} className="liveRow" data-selected={selection.selected(i)}>
+                <div className="selectPhoto">
+                  {selection.checkbox(i)}
+                  <InspectionPhoto item={i} km={km} />
+                </div>
                 {tg?.telegram ? (
                   <Button
                     variant="link"

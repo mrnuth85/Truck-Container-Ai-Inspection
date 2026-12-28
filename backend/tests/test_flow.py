@@ -1230,7 +1230,9 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch, receipt_a
     import telegram_group
     from db import TelegramGroup
 
-    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL","http://192.168.0.49:8087")
+    origin = "http://1.1.1.1:8087" if receipt_available else "http://192.168.0.49:8087"
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL", origin)
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_HTTP_ORIGIN", origin)
     group_calls = []
     monkeypatch.setattr(telegram_group, "configuration", jobs.configuration)
     monkeypatch.setattr(telegram_group, "schedule", jobs.group_send.run)
@@ -1279,7 +1281,7 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch, receipt_a
         assert request.url.path == "/bot12345:fake/sendPhoto"
         body = request.read()
         assert "ផ្អាកការប្រើប្រាស់".encode() in body
-        assert b"/view#view=" in body
+        assert (origin + "/view#view=").encode() in body
         assert b"image/jpeg" in body and b'"message_id": 93' in body
         assert "🟡 ១. គម្របម៉ាស៊ីនកំពិត".encode() in body
         assert "ពិនិត្យគម្របម៉ាស៊ីន។".encode() in body
@@ -1324,7 +1326,7 @@ def test_chat_upload_through_analysis_to_telegram(client, monkeypatch, receipt_a
     assert "🟡 ១. គម្របម៉ាស៊ីនកំពិត" in flag["caption"] and "reply_parameters" not in flag
     assert "ពិនិត្យគម្របម៉ាស៊ីន។" in flag["caption"] and "ផ្អាកការប្រើប្រាស់" in flag["caption"]
     url = json.loads(flag["reply_markup"])["inline_keyboard"][0][0]["url"]
-    assert url.startswith("http://192.168.0.49:8087/view#view=")
+    assert url.startswith(origin + "/view#view=")
     public = TestClient(main.app)
     public.headers["x-report"] = url.split("#view=")[1]
     meta = public.get("/api/public/inspection").json()
@@ -2742,13 +2744,22 @@ def test_telegram_screening_delivery(client, monkeypatch, mixed):
             telegram_group.deliver(p.id, recover_skipped=True)
         assert len(workflow.report(db, db.get(Inspection, item.id), True)["photos"]) == int(mixed)
     warnings = [(data, files) for method, data, files in calls if method == "sendMessage"]
-    assert len(calls) == 3 + 2 * mixed and len(warnings) == 3
+    assert len(calls) == 4 + 2 * mixed and len(warnings) == 3
+    alerts = [(data, files) for method, data, files in calls
+              if method == "sendPhoto" and "reply_markup" not in data]
+    assert len(alerts) == 1
+    alert, upload = alerts[0]
+    assert str(alert["chat_id"]) == "-321" and "ការព្រមាន" in alert["caption"]
+    assert item.ref() in alert["caption"] and "អ្នកផ្ញើ" in alert["caption"]
+    # Provider calls may run out of upload order. Compare against the actual verdict.
+    unrelated = next(p for p in blocked if p.error == "UnrelatedPhoto")
+    assert upload["photo"][1] == telegram_results.annotated(unrelated)
     for data, files in warnings:
         assert str(data["chat_id"]) == "777" and "សូមផ្ញើ" in data["text"]
         assert not files and "reply_markup" not in data
     assert {d["text"].splitlines()[0] for d, _ in warnings} == set(WARNINGS.values())
     if mixed:
-        photos = [data for method, data, files in calls if method == "sendPhoto" and files]
+        photos = [data for method, data, files in calls if method == "sendPhoto" and files and "reply_markup" in data]
         assert sorted(str(d["chat_id"]) for d in photos) == ["-321", "777"]
         guest = TestClient(main.app)
         path = "/api/public/inspection"
@@ -2932,3 +2943,224 @@ def test_unsaved_model_probe(client, monkeypatch):
     assert bad.status_code == 422 and "secret" not in bad.text
     assert [p["model"] for p in client.get("/api/providers").json()] == ["original"]
     assert client.post("/api/providers/test-model",json=dict(draft,adapter="Fake")).status_code == 422
+
+
+def test_admin_delete_selected(client):
+    from db import (Photo, Repair, RepairImage, Event, Share, Export, Attempt, GroupDelivery,
+                    TelegramTiming, VisionWait, Revision, Notice, storage, now)
+    path = "/api/inspections/delete-selected"
+    first, second, keep = [upload(client) for _ in range(3)]
+    with Session.begin() as db:
+        photo = db.query(Photo).filter_by(inspection=first).one()
+        pid = photo.id
+        other = db.query(Photo).filter_by(inspection=keep).one().id
+        repair = Repair(inspection=first)
+        db.add(repair)
+        db.flush()
+        image = RepairImage(repair=repair.id, owner=1)
+        job = Export(inspection=first, owner=1, status="ready")
+        db.add_all([image, job, Attempt(photo=pid, outcome="ok"),
+                    Revision(photo=pid, actor=1), Share(id="example", inspection=first, expires=now()+100),
+                    GroupDelivery(photo=pid, revision="rev", sender=1),
+                    TelegramTiming(photo=pid, run="r", received_ms=10),
+                    VisionWait(photo=pid, route="test", due=now()+500, used=1)])
+        db.flush()
+        files = [storage / image.id, storage / (job.id + ".pdf")]
+        for f in files:
+            f.write_bytes(b"fixture")
+    response = client.post(path, json={"ids":[first, second, first]})
+    assert response.json() == {"trashed":2}
+    trash = "/api/admin/trash"
+    assert all(f.exists() for f in [*files, storage / pid])
+    assert client.get("/api/inspections").json()["total"] == 1
+    assert [i["id"] for i in client.get("/api/admin/monitor").json()["items"]] == [keep]
+    assert client.get(f"/api/inspections/{first}").status_code == 404
+    page = client.get(trash).json()
+    assert page["total"] == 2 and {i["id"] for i in page["items"]} == {first, second}
+    assert page["items"][0]["deleted_by"] == "admin@example.org"
+    with Session() as db:
+        assert db.get(Inspection, first) is None
+        assert db.query(Share).count() == 0
+    for action in ("/purge", "/restore"):
+        assert client.post(trash + action, json={"ids":[first, keep]}).status_code == 409
+    assert client.post(trash + "/restore", json={"ids":[first]}).json() == {"restored":1}
+    assert client.get(f"/api/inspections/{first}").status_code == 200
+    assert client.get(trash).json()["total"] == 1
+    assert client.get("/api/inspections").json()["total"] == 2
+    assert first in [i["id"] for i in client.get("/api/admin/monitor").json()["items"]]
+    assert client.post(trash + "/purge", json={"ids":[first]}).status_code == 409
+    assert client.post(path, json={"ids":[first]}).status_code == 200
+    response = client.post(trash + "/purge", json={"ids":[first, second]})
+    assert response.json() == {"deleted":2, "cleanup_failed":0}
+    assert client.get(trash).json()["total"] == 0
+    assert client.post(trash + "/restore", json={"ids":[first]}).status_code == 409
+    assert all(not f.exists() for f in [*files, storage / pid])
+    assert (storage / other).exists()
+    assert [i["id"] for i in client.get("/api/inspections").json()["items"]] == [keep]
+    assert [i["id"] for i in client.get("/api/admin/monitor").json()["items"]] == [keep]
+    assert client.get(f"/api/inspections/{first}").status_code == 404
+    with Session() as db:
+        for model in (Repair, RepairImage, Export, Share, GroupDelivery, VisionWait,
+                      Revision, Attempt, TelegramTiming):
+            assert db.query(model).count() == 0
+        assert db.query(Notice).filter(Notice.inspection.in_([first,second])).count() == 0
+        assert db.query(Event).filter_by(action="Deleted inspection", actor=1).count() == 2
+
+
+def test_delete_selection_guardrails(client):
+    from db import Photo, storage, Export
+    path = "/api/inspections/delete-selected"
+    a, b = upload(client), upload(client)
+    with Session.begin() as db:
+        db.add(User(role="inspector", email="inspector@example.org",
+                    password=passwords.hash("test-only-long")))
+        pid = db.query(Photo).filter_by(inspection=a).one().id
+    inspector = sign("inspector")
+    assert inspector.get("/api/admin/trash").status_code == 403
+    assert inspector.put("/api/admin/trash/retention", json={"enabled": True}).status_code == 403
+    for route in (path, "/api/admin/trash/purge", "/api/admin/trash/restore"):
+        assert inspector.post(route, json={"ids":[a]}).status_code == 403
+        assert client.post(route, json={"ids":[a]}, headers={"x-csrf":"bad"}).status_code == 403
+    for ids in ([], [True], [0], [a]*51):
+        assert client.post(path, json={"ids":ids}).status_code == 422
+    assert client.post(path, json={"ids":[a,999999]}).status_code == 409
+    with Session.begin() as db:
+        db.get(Inspection,b).status="AI_PROCESSING"
+    assert client.post(path, json={"ids":[a,b]}).status_code == 409
+    with Session.begin() as db:
+        db.get(Inspection,b).status="AI_COMPLETED"
+        db.add(Export(inspection=b,owner=1,status="processing"))
+    assert client.post(path, json={"ids":[a,b]}).status_code == 409
+    assert (storage / pid).exists() and client.get("/api/inspections").json()["total"] == 2
+
+
+def test_trash_visibility_and_resume(client):
+    from db import Notice, Photo, Event
+    iid = upload(client)
+    with Session.begin() as db:
+        item = db.get(Inspection, iid)
+        pid = db.query(Photo.id).filter_by(inspection=iid).scalar()
+        db.add(Notice(owner=1, inspection=iid, message="Trash visibility test"))
+    url = f"/api/photos/{pid}?thumbnail=true"
+    assert client.get(url).status_code == 200
+    assert client.post("/api/inspections/delete-selected", json={"ids":[iid]}).is_success
+    assert client.get(url).status_code == 404
+    assert client.get("/api/admin/monitor").json()["today"] == 0
+    assert client.get("/api/notices/history").json()["items"] == []
+    with Session() as db:
+        assert pipeline.locked(db, iid, item.run) is None
+    assert client.post("/api/admin/trash/restore", json={"ids":[iid]}).is_success
+    assert client.get(url).status_code == 200
+    assert client.get("/api/admin/monitor").json()["today"] == 1
+    assert client.get("/api/notices/history").json()["items"]
+    with Session() as db:
+        assert pipeline.locked(db, iid, item.run).status == item.status
+        assert db.query(Event).filter_by(action="Restored inspection", inspection=iid).count() == 1
+
+
+def test_trash_retention(client, monkeypatch):
+    import inspection_delete
+    import jobs
+    from db import Event, Photo, storage, now
+
+    stamp = now()
+    monkeypatch.setattr(inspection_delete, "now", lambda: stamp)
+    path = "/api/admin/trash"
+    config = path + "/retention"
+    a, b, active = [upload(client) for _ in range(3)]
+    with Session() as db:
+        pid = db.query(Photo.id).filter_by(inspection=a).scalar()
+    assert client.post("/api/inspections/delete-selected", json={"ids": [a, b]}).is_success
+    page = client.get(path).json()
+    assert not page["auto_delete"] and page["items"][0]["days_left"] is None
+    assert client.put(config, json={"enabled": "true"}).status_code == 422
+    assert client.put(config, json={"enabled": True}, headers={"x-csrf":"wrong"}).status_code == 403
+    assert client.put(config, json={"enabled": True}).is_success
+    page = client.get(path).json()
+    assert page["auto_delete"] and page["items"][0]["days_left"] == 30
+    assert page["items"][0]["purge_at"] == stamp + 30 * 86400
+    stamp += 30 * 86400 - 1
+    assert client.get(path).json()["items"][0]["days_left"] == 1
+    assert jobs.cleanup_trash() == 0
+    assert client.post(path + "/restore", json={"ids": [b]}).is_success
+    assert client.post("/api/inspections/delete-selected", json={"ids": [b]}).is_success
+    stamp += 1
+    rows = {r["id"]: r for r in client.get(path).json()["items"]}
+    assert rows[a]["days_left"] == 0 and rows[b]["days_left"] == 30
+    assert client.put(config, json={"enabled": False}).is_success
+    assert jobs.cleanup_trash() == 0 and (storage / pid).exists()
+    assert client.put(config, json={"enabled": True}).is_success
+    assert jobs.app.conf.beat_schedule["cleanup-trash"]["task"] == jobs.cleanup_trash.name
+    assert jobs.cleanup_trash() == 1
+    assert jobs.cleanup_trash() == 0
+    assert not (storage / pid).exists()
+    assert [r["id"] for r in client.get(path).json()["items"]] == [b]
+    assert client.get(f"/api/inspections/{active}").is_success
+    with Session() as db:
+        assert db.query(Event).filter_by(action="Expired after 30 days in Trash", actor=None).count() == 1
+        assert db.query(Event).filter_by(action="Enabled 30-day Trash cleanup", actor=1).count() == 2
+
+
+def test_three_day_trash_reminders(client, monkeypatch):
+    import inspection_delete
+    import jobs
+    from db import Notice, now
+
+    stamp = now()
+    monkeypatch.setattr(inspection_delete, "now", lambda: stamp)
+    trash = "/api/admin/trash"
+    config = trash + "/retention"
+    history = "/api/notices/history"
+    a, b = upload(client), upload(client)
+    with Session.begin() as db:
+        for name, role in (("second", "administrator"), ("inactive", "admin"), ("viewer", "viewer")):
+            db.add(User(email=name+"@example.org", password=db.get(User, 1).password,
+                        role=role, active=name != "inactive"))
+    assert client.post("/api/inspections/delete-selected", json={"ids": [a,b]}).is_success
+    assert client.put(config, json={"enabled": True}).is_success
+    stamp += 27 * 86400 - 1
+    jobs.cleanup_trash()
+    assert not client.get("/api/notices").json()
+    stamp += 1
+    jobs.cleanup_trash()
+    notices = client.get(history+"?group=updates").json()
+    assert notices["unread"] == 2
+    assert {n["inspection"] for n in notices["items"]} == {a,b}
+    for n in notices["items"]:
+        assert n["message"].startswith("Trash · INS/")
+        assert n["message"].endswith(str(stamp + 3 * 86400))
+    assert not client.get(history+"?group=uploads").json()["items"]
+    assert [r["id"] for r in client.get(trash+f"?inspection={a}").json()["items"]] == [a]
+    assert len(sign("second").get("/api/notices").json()) == 2
+    assert not sign("viewer").get("/api/notices").json()
+    assert client.post("/api/notices/read-all?through="+str(notices["items"][0]["id"])).json()["marked"] == 2
+    jobs.cleanup_trash()
+    assert not client.get("/api/notices").json()
+    with Session() as db:
+        assert db.query(Notice).filter(Notice.message.startswith("Trash · ")).count() == 4
+    assert client.put(config, json={"enabled":False}).is_success
+    assert not client.get(history).json()["items"]
+    assert client.put(config, json={"enabled":True}).is_success
+    jobs.cleanup_trash()
+    assert not client.get("/api/notices").json()
+    assert client.post(trash+"/restore", json={"ids":[a]}).is_success
+    assert client.post(trash+"/purge", json={"ids":[b]}).is_success
+    assert not client.get(history+"?q=Trash").json()["items"]
+    assert client.post("/api/inspections/delete-selected", json={"ids":[a]}).is_success
+    stamp += 28 * 86400
+    jobs.cleanup_trash()
+    assert len(client.get("/api/notices").json()) == 1
+
+def test_public_http_quick_view_requires_exact_origin(monkeypatch):
+    import quick_view
+    origin = "http://1.1.1.1:8087"
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL", origin)
+    monkeypatch.delenv("TELEGRAM_QUICK_VIEW_HTTP_ORIGIN", raising=False)
+    assert not quick_view.base_url()
+    monkeypatch.setenv("TELEGRAM_QUICK_VIEW_HTTP_ORIGIN", origin)
+    assert quick_view.base_url() == origin
+    for other in (origin + "/path", origin + "?x=1", origin + "#fragment",
+                  origin.replace("8087", "8088"), origin.replace("1.1.1.1", "1.0.0.1"),
+                  origin.replace("//", "//user@")):
+        monkeypatch.setenv("TELEGRAM_QUICK_VIEW_URL", other)
+        assert not quick_view.base_url()

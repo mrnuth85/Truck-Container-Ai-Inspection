@@ -13,6 +13,7 @@ import { Bell, UserRound } from 'lucide-react';
 export function Account({
   run,
   open,
+  openTrash,
   revision,
   adminId,
   pageTitle,
@@ -24,6 +25,7 @@ export function Account({
   revision?: number;
   run: Run;
   open: (id: number) => void;
+  openTrash: (id: number) => void;
 }) {
   const audio = useAlertSound(adminId);
   const [view, setView] = useState('');
@@ -67,7 +69,7 @@ export function Account({
           const previous = latest.current;
           if (previous !== null && rows[0]?.id > previous) setArrival(rows[0].id);
           const next = rows.find(
-            (n) => n.message.startsWith('Admin · ') && previous !== null && n.id > previous,
+            (n) => (n.message.startsWith('Admin · ') || n.message.startsWith('Trash · ')) && previous !== null && n.id > previous,
           );
           if (next) setToast(next);
           if (adminId) for (const n of newAlerts(rows, previous).reverse()) audio.notify(n);
@@ -109,7 +111,8 @@ export function Account({
       }
       if (show && n) {
         setView('');
-        open(n.inspection);
+        if (n.message.startsWith('Trash · ')) openTrash(n.inspection);
+        else open(n.inspection);
       }
     } catch (e) {
       setNoticeError(e instanceof Error ? e.message : 'Could not update notifications.');

@@ -83,6 +83,8 @@ def respond(data, sender):
             return unavailable
         photo = db.get(Photo, reply.photo)
         item = db.get(Inspection, photo.inspection, with_for_update=True)
+        if not item:
+            return unavailable
         user = db.get(User, item.owner, with_for_update=True)
         if (
             not user.active

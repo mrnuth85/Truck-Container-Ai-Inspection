@@ -74,10 +74,10 @@ export default function TelegramGroup({ group, km, connected, refresh }: {
         </div>
         <div>
           <div className="relayOption">
-            <Label htmlFor="groupFlags"><Flag size={15} />{tr('Send annotated results only', 'ផ្ញើតែរូបដែលបានគូសសម្គាល់ និងលទ្ធផល')}</Label>
+            <Label htmlFor="groupFlags"><Flag size={15} />{tr('Send results and unrelated photo warnings', 'ផ្ញើលទ្ធផល និងការព្រមានអំពីរូបភាពមិនពាក់ព័ន្ធ')}</Label>
             <Switch id="groupFlags" disabled={busy} checked={values.enabled} onCheckedChange={enabled => edit({ enabled })} />
           </div>
-          <small>{tr('Every completed Telegram photo result is posted once, even when no damage is found. The group sees the sender’s name and the same image and safety summary. The bot never forwards the original message.', 'ផ្ញើលទ្ធផលរូបថត Telegram នីមួយៗដែលបានវិភាគរួចម្តង ទោះបីមិនឃើញការខូចខាតក៏ដោយ។ ក្រុមឃើញឈ្មោះអ្នកផ្ញើ រូបលទ្ធផល និងសេចក្តីសង្ខេបសុវត្ថិភាព។ មិនបញ្ជូនសារដើមទេ។')}</small>
+          <small>{tr('Every completed Telegram photo result is posted once, even when no damage is found. The group sees the sender’s name and the same image and safety summary. Unrelated photos are shared with the sender’s name and a Khmer warning. Inappropriate and unverified images stay private.', 'ផ្ញើលទ្ធផលរូបថត Telegram នីមួយៗដែលបានវិភាគរួចម្តង ទោះបីមិនឃើញការខូចខាតក៏ដោយ។ ក្រុមឃើញឈ្មោះអ្នកផ្ញើ រូបលទ្ធផល និងសេចក្តីសង្ខេបសុវត្ថិភាព។ រូបភាពមិនពាក់ព័ន្ធត្រូវបានផ្ញើជាមួយឈ្មោះអ្នកផ្ញើ និងការព្រមានជាភាសាខ្មែរ។ រូបភាពមិនសមរម្យ ឬមិនអាចផ្ទៀងផ្ទាត់បាន មិនត្រូវបានផ្ញើទៅក្រុមទេ។')}</small>
         </div>
       </div>
       {group.changed && <Alert>{tr('Bot changed. Verify and save this group again.', 'បូតបានផ្លាស់ប្តូរ។ សូមផ្ទៀងផ្ទាត់ និងរក្សាទុកក្រុមម្ដងទៀត។')}</Alert>}
