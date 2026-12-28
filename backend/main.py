@@ -1,3 +1,4 @@
+from cryptography.fernet import InvalidToken
 import driver_advice
 from inspection_delete import TRASH_NOTICE, RetentionSetting, Selection, change_selection, set_retention, trash_page
 from model_catalog import CatalogRequest, ModelTest, catalog_key, load_models
@@ -1388,7 +1389,10 @@ def telegram_status(
     search: str = Query("", max_length=100),
     page: int = Query(1, ge=1, le=1000000),
 ):
-    enabled, token, username, revision = configuration(db)
+    try:
+        enabled, token, username, revision = configuration(db)
+    except InvalidToken:
+        enabled, token, username, revision = False, "", None, "token-unreadable"
     webhook = env.get("TELEGRAM_MODE") == "webhook"
     state = "disabled"
     if webhook:
@@ -1533,11 +1537,15 @@ def telegram_save(data: BotSettings, user=ADMIN, db=DB):
     require(
         env.get("TELEGRAM_MODE") != "webhook", "Webhook mode is managed in .env", 409
     )
-    _, stored, username, _ = configuration(db)
-    token = data.token.strip() or stored
-    require(token, "Enter a token first.", 422)
-    if data.enabled or data.token.strip():
+    supplied = data.token.strip()
+    if supplied:
+        token = supplied
         username = verify_bot(token)
+    else:
+        _, token, username, _ = configuration(db)
+        require(token, "Enter a token first.", 422)
+        if data.enabled:
+            username = verify_bot(token)
     db.merge(
         TelegramConfig(
             id=1,
