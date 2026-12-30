@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from db import env, Session, User, Inspection, TelegramConfirmation, uid, now
 from sqlalchemy.exc import IntegrityError
 from workflow import submit, MODES
+from video import extract_frames, MAX_BYTES, MAX_FRAMES
 
 dp = Dispatcher(
     storage=RedisStorage.from_url(
@@ -228,8 +229,70 @@ albums = {}
         (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".3gp")
     )
 )
-async def request_stills(message: Message, state: FSMContext):
-    await message.answer(phrase("video", await state.get_data()))
+async def scan_video(message: Message, owner: int, state: FSMContext, received_ms: int):
+    data = await state.get_data()
+    if data.get("step") in ("vehicle", "purpose", "mode"):
+        return await message.answer(phrase(data["step"], data))
+    file = (
+        message.video or message.video_note or message.animation or message.document
+    )
+    if (file.file_size or 0) > MAX_BYTES:
+        return await message.answer(phrase("video", data))
+    receipt = None
+    try:
+        try:
+            receipt = await message.answer(phrase("received_video", data))
+        except (TelegramAPIError, TimeoutError, OSError):
+            pass
+        buf = io.BytesIO()
+        await message.bot.download(file, destination=buf, timeout=180)
+        with Session() as db:
+            policy = settings(db)
+        frames = await asyncio.to_thread(
+            extract_frames, buf.getvalue(), min(MAX_FRAMES, policy.upload_limit)
+        )
+        if not frames:
+            return await message.answer(phrase("video", data))
+        setting = data.get("mode") or policy.default_mode
+
+        def create():
+            with Session() as db:
+                user = db.get(User, owner)
+                if not user.active or user.telegram != str(message.from_user.id):
+                    raise HTTPException(403, "Account changed")
+                item = submit(
+                    db,
+                    user,
+                    frames,
+                    setting,
+                    (data.get("purpose") or message.caption or "Video scan")[:180],
+                    vehicle=data.get("vehicle"),
+                    source="telegram",
+                    telegram_messages=[message.message_id] * len(frames),
+                    telegram_bot_id=message.bot.id,
+                    telegram_arrivals=[received_ms] * len(frames),
+                    confirmation=(message.bot.id, receipt.message_id) if receipt else None,
+                    telegram_language=language(data),
+                    request_key=f"{message.bot.id}:{message.from_user.id}:{message.message_id}",
+                )
+                saved = db.get(TelegramConfirmation, item.id) if receipt else None
+                return item, saved and saved.message_id == receipt.message_id
+
+        item, tracked = await asyncio.to_thread(create)
+        if tracked:
+            receipt = None
+        print(f"telegram_video inspection={item.id} frames={len(frames)}", flush=True)
+        await state.set_data({"preferred_language": language(data), "mode": setting})
+    except HTTPException as e:
+        await message.answer(
+            e.detail if language(data) == "en" else phrase("invalid", data)
+        )
+    finally:
+        if isinstance(receipt, Message):
+            try:
+                await receipt.delete()
+            except (TelegramAPIError, TimeoutError, OSError):
+                pass
 
 
 @dp.message(F.photo | F.document)

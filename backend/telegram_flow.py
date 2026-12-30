@@ -25,8 +25,12 @@ TEXT = {
         "✅ បានទទួលរូបថតហើយ។ កំពុងពិនិត្យការខូចខាត…",
     ),
     "video": (
-        "Videos cannot be assessed. Please send clear still photos of the whole container and close-ups of the damage from a safe place. Do not use it until an authorized inspector checks and clears it.",
-        "មិនអាចវាយតម្លៃតាមវីដេអូបានទេ។ សូមផ្ញើរូបថតច្បាស់នៃកុងតឺន័រទាំងមូល និងរូបថតជិតកន្លែងខូចខាតពីទីតាំងដែលមានសុវត្ថិភាព។ កុំប្រើប្រាស់រហូតដល់អ្នកត្រួតពិនិត្យពិនិត្យផ្ទាល់ និងអនុញ្ញាត។",
+        "This video could not be read. Send a video under 20 MB, or clear still photos. Do not use the container until an authorized inspector checks and clears it.",
+        "មិនអាចអានវីដេអូនេះបានទេ។ សូមផ្ញើវីដេអូតូចជាង ២០ MB ឬរូបថតច្បាស់។ កុំប្រើប្រាស់កុងតឺន័ររហូតដល់អ្នកត្រួតពិនិត្យពិនិត្យផ្ទាល់ និងអនុញ្ញាត។",
+    ),
+    "received_video": (
+        "✅ Video received. Checking the clearest frames. Damage not visible in these frames can be missed.",
+        "✅ បានទទួលវីដេអូហើយ។ កំពុងពិនិត្យរូបភាពច្បាស់ៗពីវីដេអូ។ ការខូចខាតដែលមើលមិនឃើញក្នុងរូបភាពទាំងនោះ អាចត្រូវបានរំលង។",
     ),
     "limit": (
         "Up to {limit} photos, 12 MB each, 60 MB total.",

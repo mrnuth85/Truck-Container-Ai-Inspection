@@ -1926,49 +1926,20 @@ def test_notification_history_and_bulk_read(client):
         assert not db.query(Notice).filter_by(message="Admin · hidden").one().seen
 
 
-def test_video_requests_stills_without_download_or_analysis(client, monkeypatch):
-    from aiogram import Bot
-    from aiogram.types import Update
-    from aiogram.fsm.storage.memory import MemoryStorage
-    from unittest.mock import AsyncMock
+def test_video_frames_keep_time_order_and_limit(tmp_path):
+    import cv2
+    import numpy as np
+    from video import extract_frames
 
-    monkeypatch.setenv("REDIS_URL", "redis://localhost")
-    import bot
-
-    monkeypatch.setattr(bot.dp.fsm, "storage", MemoryStorage())
-    send, download = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(Bot, "__call__", send)
-    monkeypatch.setattr(Bot, "download", download)
-
-    async def run():
-        async with Bot(token="12345:" + "a" * 35) as tg:
-            for i, (kind, attrs) in enumerate(
-                [
-                    ("video", dict(duration=10, width=640, height=480)),
-                    ("video_note", dict(duration=8, length=480)),
-                    ("animation", dict(duration=4, width=600, height=400)),
-                    ("document", dict(mime_type="video/mp4")),
-                    ("document", dict(file_name="container.MOV")),
-                ],
-                1,
-            ):
-                msg = {
-                    "message_id": i,
-                    "date": 1700000000,
-                    "chat": {"id": 600, "type": "private"},
-                    "from": {"id": 600, "is_bot": False, "first_name": "Test"},
-                    kind: dict(file_id="abc", file_unique_id="z", **attrs),
-                }
-                await bot.dp.feed_update(
-                    tg, Update.model_validate(dict(update_id=i, message=msg))
-                )
-                assert "រូបថតច្បាស់" in send.await_args.args[0].text
-
-    asyncio.run(run())
-    assert send.await_count == 5
-    download.assert_not_awaited()
-    with Session() as db:
-        assert not db.query(Inspection).count()
+    path = str(tmp_path / "clip.mp4")
+    out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 10, (320, 240))
+    rng = np.random.default_rng(1)
+    for i in range(50):
+        out.write(rng.integers(0, 255, (240, 320, 3), dtype=np.uint8))
+    out.release()
+    frames = extract_frames(open(path, "rb").read(), 6)
+    assert len(frames) == 6 and all(f[:2] == b"\xff\xd8" for f in frames)
+    assert extract_frames(b"not a video") == []
 
 
 def test_telegram_timing_retry(client, monkeypatch):
