@@ -1,5 +1,6 @@
 """Private uploads only. Keep group delivery independent from driver replies."""
 
+from telegram_config import API_BASE
 import quick_view
 import json
 import logging
@@ -47,7 +48,7 @@ def verify(db, chat):
 
             def fetch(method, **args):
                 r = client.post(
-                    f"https://api.telegram.org/bot{token}/{method}",
+                    f"{API_BASE}/bot{token}/{method}",
                     json={"chat_id": chat, **args},
                 )
                 if not r.is_success or not r.json().get("ok"):
@@ -284,7 +285,7 @@ def deliver(pid, *, recover_skipped=False):
             # Without findings this re-encodes the warning photo without EXIF or boxes.
             jpeg = annotated(photo)
             response = telegram_client().post(
-                f"https://api.telegram.org/bot{token}/{method}",
+                f"{API_BASE}/bot{token}/{method}",
                 data=data,
                 files={"photo": ("inspection.jpg", jpeg, "image/jpeg")},
                 timeout=25,

@@ -1,15 +1,33 @@
 """Shared configuration for the API, polling service and notification workers."""
 
 import logging
+import os
 import re
 import httpx
 from fastapi import HTTPException
 from db import TelegramConfig, cipher, env
 
 
+CLOUD_API = "https://api.telegram.org"
+# Set in docker-compose.yml to use the local Bot API server.
+LOCAL_API = os.environ.get("TELEGRAM_API_BASE", "").rstrip("/")
+API_BASE = LOCAL_API or CLOUD_API
+MAX_VIDEO_BYTES = (100 if LOCAL_API else 20) * 1024**2
+
+
+def bot_session():
+    """aiogram session for the local server; None keeps the default cloud session."""
+    if not LOCAL_API:
+        return None
+    from aiogram.client.session.aiohttp import AiohttpSession
+    from aiogram.client.telegram import TelegramAPIServer
+
+    return AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_API, is_local=True))
+
+
 # HTTPX includes the request URL in its INFO logs. Telegram embeds the token there.
 logging.getLogger("httpx").addFilter(
-    lambda record: "api.telegram.org/bot" not in record.getMessage()
+    lambda record: f"{API_BASE}/bot" not in record.getMessage()
 )
 
 
@@ -37,7 +55,7 @@ def verify_bot(token):
         with httpx.Client(timeout=6, trust_env=False) as client:
 
             def fetch(method):
-                response = client.post(f"https://api.telegram.org/bot{token}/{method}")
+                response = client.post(f"{API_BASE}/bot{token}/{method}")
                 if response.status_code in (401, 404):
                     raise HTTPException(
                         422, "Telegram rejected this token. Check BotFather."

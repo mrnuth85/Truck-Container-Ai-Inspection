@@ -16,7 +16,8 @@ from fastapi import HTTPException
 from db import env, Session, User, Inspection, TelegramConfirmation, uid, now
 from sqlalchemy.exc import IntegrityError
 from workflow import submit, MODES
-from video import extract_frames, MAX_BYTES, MAX_FRAMES
+from video import extract_frames, MAX_FRAMES
+from telegram_config import MAX_VIDEO_BYTES, bot_session
 
 dp = Dispatcher(
     storage=RedisStorage.from_url(
@@ -236,7 +237,7 @@ async def scan_video(message: Message, owner: int, state: FSMContext, received_m
     file = (
         message.video or message.video_note or message.animation or message.document
     )
-    if (file.file_size or 0) > MAX_BYTES:
+    if (file.file_size or 0) > MAX_VIDEO_BYTES:
         return await message.answer(phrase("video", data))
     receipt = None
     try:
@@ -245,7 +246,8 @@ async def scan_video(message: Message, owner: int, state: FSMContext, received_m
         except (TelegramAPIError, TimeoutError, OSError):
             pass
         buf = io.BytesIO()
-        await message.bot.download(file, destination=buf, timeout=180)
+        info = await message.bot.get_file(file.file_id, request_timeout=900)
+        await message.bot.download_file(info.file_path, buf, timeout=900)
         with Session() as db:
             policy = settings(db)
         frames = await asyncio.to_thread(
@@ -476,7 +478,7 @@ async def main():
                 continue
             delay = 5
             try:
-                async with Bot(token=token) as bot:
+                async with Bot(token=token, session=bot_session()) as bot:
                     await poll(bot, redis, revision)
                 continue
             except TelegramConflictError:

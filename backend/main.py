@@ -1593,7 +1593,9 @@ async def telegram_webhook(req: Request):
             require(await redis.get(key) == b"done", "Update in progress", 503)
             return {"ok": True}
         try:
-            async with Bot(token=env["TELEGRAM_BOT_TOKEN"]) as bot:
+            from telegram_config import bot_session
+
+            async with Bot(token=env["TELEGRAM_BOT_TOKEN"], session=bot_session()) as bot:
                 await dp.feed_update(bot, update)
             await redis.set(key, "done", ex=86400)
         except Exception:

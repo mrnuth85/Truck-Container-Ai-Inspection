@@ -9,6 +9,7 @@ x-server: &server
     MYSQL_HOST: ${MYSQL_HOST:-mysql-container}
     MYSQL_PORT: ${MYSQL_PORT:-3306}
     REDIS_URL: ${REDIS_URL:-redis://Redis-On-Mac:6379/0}
+    TELEGRAM_API_BASE: http://telegram-api:8081
   volumes: [evidence:/app/storage]
   networks: [shared]
   restart: unless-stopped
@@ -27,6 +28,10 @@ services:
     environment:
       <<: *server-env
       LOGIN_PROXY_HOST: web
+    group_add: ["101"]
+    volumes:
+      - evidence:/app/storage
+      - telegram-data:/var/lib/telegram-bot-api:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8087/api/health',timeout=4)"]
       interval: 10s
@@ -50,6 +55,19 @@ services:
   bot:
     <<: *server
     command: python bot.py
+    group_add: ["101"]
+    volumes:
+      - evidence:/app/storage
+      - telegram-data:/var/lib/telegram-bot-api:ro
+  telegram-api:
+    image: aiogram/telegram-bot-api:latest
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}
+      TELEGRAM_LOCAL: "1"
+    volumes: [telegram-data:/var/lib/telegram-bot-api]
+    networks: [shared]
+    restart: unless-stopped
   web:
     build: ./frontend
     ports: ["127.0.0.1:${APP_PORT:-8087}:80"]
@@ -79,3 +97,4 @@ networks:
     name: sv-damage-shared
 volumes:
   evidence:
+  telegram-data:

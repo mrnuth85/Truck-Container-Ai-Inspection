@@ -25,8 +25,8 @@ TEXT = {
         "✅ បានទទួលរូបថតហើយ។ កំពុងពិនិត្យការខូចខាត…",
     ),
     "video": (
-        "This video could not be read. Send a video under 20 MB, or clear still photos. Do not use the container until an authorized inspector checks and clears it.",
-        "មិនអាចអានវីដេអូនេះបានទេ។ សូមផ្ញើវីដេអូតូចជាង ២០ MB ឬរូបថតច្បាស់។ កុំប្រើប្រាស់កុងតឺន័ររហូតដល់អ្នកត្រួតពិនិត្យពិនិត្យផ្ទាល់ និងអនុញ្ញាត។",
+        "This video could not be read. Send a video under 100 MB, or clear still photos. Do not use the container until an authorized inspector checks and clears it.",
+        "មិនអាចអានវីដេអូនេះបានទេ។ សូមផ្ញើវីដេអូតូចជាង ១០០ MB ឬរូបថតច្បាស់។ កុំប្រើប្រាស់កុងតឺន័ររហូតដល់អ្នកត្រួតពិនិត្យពិនិត្យផ្ទាល់ និងអនុញ្ញាត។",
     ),
     "received_video": (
         "✅ Video received. Checking the clearest frames. Damage not visible in these frames can be missed.",

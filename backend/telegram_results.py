@@ -1,5 +1,6 @@
 """Render a private reply without changing the stored evidence."""
 
+from telegram_config import API_BASE
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 import io
@@ -315,7 +316,7 @@ def warm_connection():
         _warm_until = time.monotonic() + 20
         # The API root redirects. Stay on the Telegram origin and avoid bot calls.
         telegram_client().get(
-            "https://api.telegram.org/", follow_redirects=False, timeout=2
+            f"{API_BASE}/", follow_redirects=False, timeout=2
         )
     except httpx.HTTPError:
         # Delivery can open its own connection if warm-up fails.
@@ -358,7 +359,7 @@ def deliver(token, chat, photo, ref, link=""):
     files = {"photo": ("inspection.jpg", jpeg, "image/jpeg")} if jpeg else None
     try:
         response = telegram_client().post(
-            f"https://api.telegram.org/bot{token}/{method}",
+            f"{API_BASE}/bot{token}/{method}",
             data=data,
             files=files,
             timeout=25,
@@ -378,7 +379,7 @@ def delete_confirmation(token, receipt):
         return False
     try:
         response = telegram_client().post(
-            f"https://api.telegram.org/bot{token}/deleteMessage",
+            f"{API_BASE}/bot{token}/deleteMessage",
             data={"chat_id": str(receipt.chat_id), "message_id": receipt.message_id},
             timeout=5,
         )
@@ -405,7 +406,7 @@ def show_retry_time(token, receipt, ref, due):
     )
     try:
         response = telegram_client().post(
-            f"https://api.telegram.org/bot{token}/editMessageText",
+            f"{API_BASE}/bot{token}/editMessageText",
             data=dict(chat_id=receipt.chat_id, message_id=receipt.message_id, text=text),
             timeout=6,
         )
