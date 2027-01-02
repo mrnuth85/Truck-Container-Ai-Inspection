@@ -1,4 +1,5 @@
 from telegram_config import configuration
+import telegram_album
 import telegram_group
 from db import Export, storage, PushDelivery
 import asyncio
@@ -201,11 +202,58 @@ def cleanup_confirmation(inspection):
             db.delete(receipt)
 
 
+def notify_video(id, run):
+    """Send one step of a video's album. None: not a video. True: call again."""
+    with Session.begin() as db:
+        item = locked(db, id, run)
+        if (
+            not item
+            or item.source != "telegram"
+            or item.notified
+            or item.status not in ("AI_COMPLETED", "PARTIAL")
+            or not (frames := telegram_album.video_frames(db, id))
+        ):
+            return None
+        user = db.get(User, item.owner)
+        enabled, token, _, _ = configuration(db)
+        if not enabled or not user.active or not user.telegram or not token:
+            return False
+        sent, marked, last = telegram_album.next_step(
+            token, user.telegram, frames, run, item.ref()
+        )
+        if not sent:
+            return False
+        warnings = []
+        for frame in marked:
+            frame.telegram_sent_run = frame.telegram_driver_run = run
+            if telegram_group.queue_warning(db, frame):
+                warnings.append(frame.id)
+        receipt = db.get(TelegramConfirmation, id) if last else None
+        cleanup = (
+            receipt is not None
+            and str(receipt.chat_id) == user.telegram
+            and not receipt.delivered
+        )
+        if cleanup:
+            receipt.delivered = True
+        if last:
+            item.notified = True
+    for photo_id in warnings:
+        telegram_group.schedule(photo_id)
+    if cleanup:
+        cleanup_confirmation(id)
+    return not last
+
+
 @app.task
 def notify(id, run):
     # Commit each successful photo before attempting the next one. The scheduler
     # can retry an interrupted album without resending the completed photos.
     while True:
+        if (more := notify_video(id, run)) is not None:
+            if more:
+                continue
+            return
         with Session.begin() as db:
             item = locked(db, id, run)
             if item and item.status == "AI_QUEUED":

@@ -32,6 +32,10 @@ TEXT = {
         "✅ Video received. Checking the clearest frames. Damage not visible in these frames can be missed.",
         "✅ បានទទួលវីដេអូហើយ។ កំពុងពិនិត្យរូបភាពច្បាស់ៗពីវីដេអូ។ ការខូចខាតដែលមើលមិនឃើញក្នុងរូបភាពទាំងនោះ អាចត្រូវបានរំលង។",
     ),
+    "video_limit": (
+        "You can send up to {limit} videos at a time. The extra videos were not checked, so send them again separately. Do not treat the container as cleared.",
+        "អ្នកអាចផ្ញើវីដេអូបានច្រើនបំផុត {limit} ក្នុងមួយដង។ វីដេអូដែលលើសមិនបានពិនិត្យទេ សូមផ្ញើម្តងទៀតដោយឡែក។ កុំចាត់ទុកថាកុងតឺន័រនេះបានអនុញ្ញាតឱ្យប្រើ។",
+    ),
     "limit": (
         "Up to {limit} photos, 12 MB each, 60 MB total.",
         "អតិបរមា {limit} រូប។ មួយរូប ១២ MB និងសរុប ៦០ MB។",

@@ -1,4 +1,5 @@
 import UploadLimit from './upload-limit';
+import VideoSettings from './video-settings';
 import TelegramGroup from "./telegram-group";
 import { Badge } from '../components/ui/badge';
 import { Alert } from '../components/ui/alert';
@@ -246,6 +247,8 @@ export default function Telegram({ km, navigate }: { km: boolean; navigate: (pat
               )}
             </small>
             <UploadLimit limit={info.upload_limit} km={km} refresh={refresh} />
+            <VideoSettings frames={info.video_frame_limit} perSend={info.video_send_limit}
+              km={km} refresh={refresh} />
             {actions && (
               <div className="replySettings">
                 <h2>

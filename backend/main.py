@@ -18,7 +18,7 @@ from datetime import date
 from db import Revision
 from db import Assignment, RepairImage, Notice, Export
 from workflow import validate
-from routing import settings, Settings, UploadLimit
+from routing import settings, Settings, UploadLimit, VideoLimits
 from db import Policy, TrashSettings
 import io
 import csv
@@ -977,6 +977,18 @@ def save_upload_limit(data: UploadLimit, user=ADMIN, db=DB):
     return data
 
 
+@app.put("/api/settings/video")
+def save_video_limits(data: VideoLimits, user=ADMIN, db=DB):
+    row = db.query(Policy).filter_by(id=1).with_for_update().first()
+    if row:
+        row.settings = {**row.settings, **data.model_dump()}
+    else:
+        db.add(Policy(id=1, settings={**settings(db).model_dump(), **data.model_dump()}))
+    audit(db, user, "Video limits changed", note=data.model_dump_json())
+    db.commit()
+    return data
+
+
 @app.get("/api/settings")
 def read_settings(user=ADMIN, db=DB):
     return settings(db)
@@ -984,8 +996,10 @@ def read_settings(user=ADMIN, db=DB):
 
 @app.put("/api/settings")
 def write_settings(data: Settings, user=ADMIN, db=DB):
-    if "upload_limit" not in data.model_fields_set:
-        data.upload_limit = settings(db).upload_limit
+    saved = settings(db)
+    for name in ("upload_limit", "video_frame_limit", "video_send_limit"):
+        if name not in data.model_fields_set:
+            setattr(data, name, getattr(saved, name))
     db.merge(Policy(id=1, settings=data.model_dump()))
     audit(db, user, "Analysis settings changed", note=data.model_dump_json())
     db.commit()
@@ -1443,6 +1457,8 @@ def telegram_status(
     return dict(
         enabled=enabled,
         upload_limit=settings(db).upload_limit,
+        video_frame_limit=settings(db).video_frame_limit,
+        video_send_limit=settings(db).video_send_limit,
         group=telegram_group.settings(db, token),
         actions=telegram_actions.settings(db),
         action_totals=telegram_actions.totals(db),

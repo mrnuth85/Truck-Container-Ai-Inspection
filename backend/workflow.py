@@ -177,13 +177,15 @@ def submit(
     telegram_language="km",
     telegram_arrivals=None,
     bypass_cache=False,
+    video=False,
 ):
     if source == "telegram":
         require(user.active and user.telegram and item is None)
         require(not vehicle or user.role in EDITORS)
     else:
         require(user.role in EDITORS)
-    limit = settings(db).upload_limit
+    # Video frames have their own limit, separate from the photo upload limit.
+    limit = settings(db).video_frame_limit if video else settings(db).upload_limit
     require(
         mode in MODES and 1 <= len(images) <= limit and len(purpose) <= 180,
         "Invalid mode, purpose or image count",

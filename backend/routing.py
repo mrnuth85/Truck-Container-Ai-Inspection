@@ -12,8 +12,15 @@ class UploadLimit(BaseModel):
     upload_limit: PhotoCount
 
 
+class VideoLimits(BaseModel):
+    video_frame_limit: PhotoCount
+    video_send_limit: int = Field(strict=True, ge=1, le=10)  # one Telegram album
+
+
 class Settings(BaseModel):
     upload_limit: PhotoCount = 12
+    video_frame_limit: PhotoCount = 10
+    video_send_limit: int = Field(default=10, ge=1, le=10)
     strategy: Literal["priority", "fastest", "cost", "quality"] = "priority"
     default_mode: Literal["FAST", "STANDARD", "ADVANCED"] = "FAST"
     fallback: bool = False

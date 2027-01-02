@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from db import env, Session, User, Inspection, TelegramConfirmation, uid, now
 from sqlalchemy.exc import IntegrityError
 from workflow import submit, MODES
-from video import extract_frames, MAX_FRAMES
+from video import extract_frames
 from telegram_config import MAX_VIDEO_BYTES, bot_session
 
 dp = Dispatcher(
@@ -221,6 +221,9 @@ async def guide(message: Message, owner: int, state: FSMContext):
 albums = {}
 
 
+video_sends = {}  # media group id -> videos received from that send
+
+
 @dp.message(
     F.video
     | F.video_note
@@ -231,6 +234,24 @@ albums = {}
     )
 )
 async def scan_video(message: Message, owner: int, state: FSMContext, received_ms: int):
+    # Videos sent together share a media group. Count before the first await.
+    if group := message.media_group_id:
+        key = (message.chat.id, group)
+        position = video_sends[key] = video_sends.get(key, 0) + 1
+        if len(video_sends) > 1000:
+            video_sends.pop(next(iter(video_sends)))
+        with Session() as db:
+            limit = settings(db).video_send_limit
+        if position > limit:
+            # Say it once, however many videos are over the limit.
+            if position == limit + 1:
+                data = await state.get_data()
+                await message.answer(phrase("video_limit", data).format(limit=limit))
+            return
+    await process_video(message, owner, state, received_ms)
+
+
+async def process_video(message: Message, owner: int, state: FSMContext, received_ms: int):
     data = await state.get_data()
     if data.get("step") in ("vehicle", "purpose", "mode"):
         return await message.answer(phrase(data["step"], data))
@@ -251,7 +272,7 @@ async def scan_video(message: Message, owner: int, state: FSMContext, received_m
         with Session() as db:
             policy = settings(db)
         frames = await asyncio.to_thread(
-            extract_frames, buf.getvalue(), min(MAX_FRAMES, policy.upload_limit)
+            extract_frames, buf.getvalue(), policy.video_frame_limit
         )
         if not frames:
             return await message.answer(phrase("video", data))
@@ -276,6 +297,7 @@ async def scan_video(message: Message, owner: int, state: FSMContext, received_m
                     confirmation=(message.bot.id, receipt.message_id) if receipt else None,
                     telegram_language=language(data),
                     request_key=f"{message.bot.id}:{message.from_user.id}:{message.message_id}",
+                    video=True,
                 )
                 saved = db.get(TelegramConfirmation, item.id) if receipt else None
                 return item, saved and saved.message_id == receipt.message_id

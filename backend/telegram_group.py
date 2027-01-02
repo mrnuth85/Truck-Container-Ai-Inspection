@@ -228,6 +228,10 @@ def deliver(pid, *, recover_skipped=False):
     from telegram_results import annotated, telegram_client
     from telegram_screening import approved
 
+    import telegram_album
+
+    if not recover_skipped and telegram_album.send_to_group(pid):
+        return
     with Session.begin() as db:
         row = db.query(GroupDelivery).filter_by(photo=pid).with_for_update().first()
         if not row or row.flagged:
